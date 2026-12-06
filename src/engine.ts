@@ -2251,41 +2251,19 @@ class PhysicsEngine {
 		return {sumNodeSpeed, maxNodeSpeed};
 	}
 
+	// The timestep is good if one double step lands close to two single steps; physicsStep moves centre/vel in place, so revert from copies.
 	adaptiveTick(timestep: number, posThreshold: number) : boolean {
-		posThreshold	= posThreshold * posThreshold;
-
-		// store the state so we can revert
-		const nodes		= this.body.nodes;
-		const prev:		Record<Id, {pos: float2; vel: float2}> = {};
-
-		for (const node of this.nodes) {
-			prev[node.id] = {
-				pos: node.centre,
-				vel: node.vel,
-			};
-		}
-
-		// first the big step and revert (save new pos)
+		const saved	= this.nodes.map(node => ({pos: node.centre.dup(), vel: node.vel.dup()}));
 		this.physicsStep(2 * timestep);
-
-		for (const nodeId of Object.keys(prev)) {
-			const node	= nodes[nodeId];
+		const big	= this.nodes.map((node, i) => {
 			const pos	= node.centre;
-			node.vel	= prev[nodeId].vel;
-			node.centre = prev[nodeId].pos;
-			prev[nodeId].pos = pos;
-		}
-
-		// now the normal step; since it's half the step, we do it twice.
+			node.centre	= saved[i].pos;
+			node.vel	= saved[i].vel;
+			return pos;
+		});
 		this.physicsStep(timestep);
 		this.physicsStep(timestep);
-		
-		for (const nodeId of Object.keys(prev)) {
-			const node = this.body.nodes[nodeId];
-			if (node.centre.sub(prev[nodeId].pos).lensq() > posThreshold)
-				return false;
-		}
-		return true;
+		return this.nodes.every((node, i) => node.centre.sub(big[i]).lensq() <= posThreshold * posThreshold);
 	}
 }
 
