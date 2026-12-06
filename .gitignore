@@ -1,0 +1,9 @@
+node_modules
+assistant
+dist
+esm
+test/*.js
+test/*.d.ts
+test/*.map
+*.tgz
+*.tsbuildinfo

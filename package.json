@@ -1,0 +1,55 @@
+{
+	"name": "@isopodlabs/network",
+	"description": "Node/edge networks: layout, force-directed physics, clustering and a canvas renderer",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/adrianstephens/ts-network.git"
+	},
+	"exports": {
+		"./engine": {
+			"types": "./dist/engine.d.ts",
+			"require": "./dist/engine.js",
+			"import": "./esm/engine.js"
+		},
+		"./render": {
+			"types": "./dist/render.d.ts",
+			"require": "./dist/render.js",
+			"import": "./esm/render.js"
+		},
+		"./canvas": {
+			"types": "./dist/canvas.d.ts",
+			"require": "./dist/canvas.js",
+			"import": "./esm/canvas.js"
+		}
+	},
+	"files": [
+		"dist/**/*.{js,d.ts}",
+		"esm/**/*.{js,d.ts}",
+		"esm/package.json"
+	],
+	"scripts": {
+		"build": "tsc -p ./tsconfig.json & tsc -p ./tsconfig.esm.json; node -e \"require('fs').writeFileSync('esm/package.json', '{\\\"type\\\": \\\"module\\\"}\\n')\"",
+		"watch": "tsc -watch -p ./",
+		"lint": "eslint \"src/**/*.ts\"",
+		"test": "ts-node -P test/tsconfig.json test/engine.ts",
+		"link": "npm link @isopodlabs/maths"
+	},
+	"keywords": [
+		"network",
+		"graph",
+		"graph-layout",
+		"force-directed",
+		"barnes-hut",
+		"kamada-kawai",
+		"hierarchical-layout",
+		"clustering",
+		"canvas",
+		"typescript"
+	],
+	"dependencies": {
+		"@isopodlabs/maths": "^1.1.1"
+	},
+	"author": "Adrian Stephens",
+	"license": "MIT",
+	"version": "0.1.0"
+}

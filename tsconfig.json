@@ -1,0 +1,26 @@
+{
+	"compilerOptions": {
+		"composite": true,
+		"target": "esnext",
+		"module": "Node16",
+		"moduleResolution": "node16",
+		"strict": true,
+		"declaration": true,
+		"stripInternal": true,
+		"skipLibCheck": true,
+		"forceConsistentCasingInFileNames": true,
+		"sourceMap": true,
+		"rootDir": "./src",
+		"outDir": "./dist",
+		"lib": [
+			"esnext",
+			"dom"
+		]
+	},
+	"include": [
+		"src/**/*.ts"
+	],
+	"exclude": [
+		"node_modules"
+	]
+}

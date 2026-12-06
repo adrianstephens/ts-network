@@ -1,0 +1,1 @@
+- [Origin and planned re-architecture](architecture.md) — extracted from vscode-extensions/modules; engine/renderer split with duplicated model; plan to run engine in the webview
