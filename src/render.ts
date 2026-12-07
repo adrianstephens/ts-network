@@ -457,7 +457,7 @@ class EdgeView {
 //-----------------------------------------------------------------------------
 
 // The edges drawn inside a cluster: those between its children, and those that cross its border
-function getClusterEdges(cluster: ClusterNode): Edge[] {
+export function getClusterEdges(cluster: ClusterNode): Edge[] {
 	const used = new Set<Edge>;
 	for (const child of Object.values(cluster.children)) {
 		for (const edge of child.edges) {
@@ -514,7 +514,12 @@ export class NetworkView extends Canvas {
 		);
 
 		this.cleanups = [
-			model.on('edgePos',		(id, from) => this.edgeView(model.edges[id]).type.getCurve(undefined).evaluate(from ? 0 : 1)),
+			model.on('edgePos',		(id, from) => {
+				const edge		= model.edges[id];
+				const cluster	= from ? edge.from! : edge.to!;
+				const outer		= this.crossing(edge, cluster);
+				return this.edgeView(outer).type.getCurve(cluster.parent).evaluate(outer.from === cluster ? 0 : 1);
+			}),
 			model.on('doneLayout',	() => this.requestRedraw()),
 			model.on('stabilizing',	() => this.requestRedraw()),
 			model.on('stabilized',	stable => {
@@ -577,6 +582,14 @@ export class NetworkView extends Canvas {
 		return this.nodeView(node).shape.distanceToBorder(dir);
 	}
 
+	// The edge drawn beside `cluster` (in its parent's space) for an edge that leaves it: up the parents while they still leave
+	// it, as an end deeper inside another cluster is lifted a level at a time
+	crossing(edge: Edge, cluster: Node) {
+		while (edge.parent?.connects(cluster))
+			edge = edge.parent;
+		return edge;
+	}
+
 	topNodes() {
 		return Object.values(this.model.nodes).filter(node => !node.parent);
 	}
@@ -629,7 +642,7 @@ export class NetworkView extends Canvas {
 			if (view.boundingBox.contains(pos)) {
 				const d		= pos.sub(node.centre);
 				const len	= d.len();
-				if (len < view.shape.distanceToBorder(d.scale(1 / len))) {
+				if (len === 0 || len < view.shape.distanceToBorder(d.scale(1 / len))) {
 					if (node instanceof ClusterNode) {
 						const child = this.findItemIn(node, Object.values(node.children), getClusterEdges(node), view.transform!.untransform(d));
 						if (child)
@@ -671,7 +684,6 @@ export class NetworkView extends Canvas {
 		const nodes = Object.values(this.selected).filter(item => item instanceof Node);
 		if (nodes.length) {
 			const cluster = this.model.cluster(nodes, options);
-			this.model.deleteDeadEdges();
 			this.clearSelection();
 			this.restart(cluster);
 		}
@@ -685,7 +697,6 @@ export class NetworkView extends Canvas {
 				item.parent.removeNode(this.model, item);
 			}
 		}
-		this.model.deleteDeadEdges();
 		this.restart(scope);
 	}
 
@@ -838,9 +849,13 @@ export class NetworkView extends Canvas {
 				}
 				this.selectRect.max	= pos;
 
+				// into the scope's space, through each cluster from the outermost in
+				const scopes: ClusterNode[] = [];
+				for (let parent = this.selectScope; parent; parent = parent.parent)
+					scopes.unshift(parent);
 				let rect = this.selectRect;
-				for (let parent = this.selectScope; parent; parent = parent.parent) {
-					const transform = this.nodeView(parent).transform!.translated(parent.centre);
+				for (const scope of scopes) {
+					const transform = this.nodeView(scope).transform!.translated(scope.centre);
 					rect = new float2.extent(transform.untransform(rect.min), transform.untransform(rect.max));
 				}
 
@@ -1374,10 +1389,11 @@ class EdgeTypeBezier2 extends EdgeType {
 
 		const parent = this.edge.parent;
 		if (parent && cluster) {
-			const pcurve	= this.view.edgeView(parent).type.getCurve(undefined);//TBD
+			const outer		= this.view.crossing(parent, cluster);
+			const pcurve	= this.view.edgeView(outer).type.getCurve(cluster.parent);
 			const transform	= this.view.nodeView(cluster).transform!.translated(cluster.centre);
 
-			if (parent.from === cluster) {
+			if (outer.from === cluster) {
 				const end	= transform.untransform(pcurve.evaluate(0));
 				const dir	= normalise(pcurve.tangent(0));
 
@@ -1389,7 +1405,7 @@ class EdgeTypeBezier2 extends EdgeType {
 					via		= end.sub(dir.scale(end.sub(to.centre).len() / 2));
 				}
 			}
-			if (parent.to === cluster) {
+			if (outer.to === cluster) {
 				const end	= transform.untransform(pcurve.evaluate(1));
 				const dir	= normalise(pcurve.tangent(1));
 

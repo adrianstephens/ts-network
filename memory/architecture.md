@@ -24,3 +24,13 @@ the duplicated model had to be kept in sync by hand.
 engine DOM-free at runtime (type-only imports from render). A Web Worker for physics was optional and not done.
 
 Option and event types still live in `render.ts`, imported type-only by the engine.
+
+**Clusters nest.** A cluster's children live in its own space (centred on it, scaled up by 1 / `scale`), so nesting
+shrinks a whole subtree; opening keeps children where they are drawn, which restores original positions only when
+clusters are opened in the reverse order of creation. Cluster edges are never maintained incrementally:
+`Network.updateClusterEdges` rebuilds them all after any change (cluster, open, remove, add across a border). An edge
+whose ends are not siblings hangs from the cluster edge between its ends lifted one level towards their innermost
+common cluster, recursively; one cluster edge per unordered pair, reused so ids and views survive. Ends can be lifted
+unevenly, so the edge drawn beside a cluster for an edge leaving it may be several parents up (`NetworkView.crossing`).
+`test/render.ts` checks drawing in a stub DOM (`test/dom.ts`); `npm run build` is incremental, so a hand-edited `dist`
+survives it.

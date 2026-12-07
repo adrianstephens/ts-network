@@ -31,7 +31,7 @@
 		"build": "tsc -p ./tsconfig.json & tsc -p ./tsconfig.esm.json; node -e \"require('fs').writeFileSync('esm/package.json', '{\\\"type\\\": \\\"module\\\"}\\n')\"",
 		"watch": "tsc -watch -p ./",
 		"lint": "eslint \"src/**/*.ts\"",
-		"test": "ts-node -P test/tsconfig.json test/engine.ts",
+		"test": "ts-node -P test/tsconfig.json test/engine.ts && ts-node -P test/tsconfig.json test/render.ts",
 		"link": "npm link @isopodlabs/maths"
 	},
 	"keywords": [

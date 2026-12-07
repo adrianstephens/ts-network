@@ -109,7 +109,7 @@ export class Node implements dispose {
 	dispose() {
 		if (this.parent)
 			delete this.parent.children[this.id];
-		this.edges.forEach(edge => edge.detachFrom(this));
+		this.edges = [];
 	}
 	
 	setOptions(options: NodeMods) {
@@ -353,6 +353,8 @@ export class Network {
 		this.edges[id] = edge;
 		from.attachEdge(edge);
 		to.attachEdge(edge);
+		if (from.parent || to.parent)
+			this.updateClusterEdges();
 		return edge;
 	}
 
@@ -376,25 +378,45 @@ export class Network {
 			this.addEdge({id, from: options.from!, to: options.to!, ...options});
 		}
 	}
+	// A node goes with its edges, and a cluster with everything in it
 	removeNode(id: Id) {
 		const node = this.nodes[id];
 		if (!node)
 			throw new Error("Can't find node");
 
-		for (const edge of [...node.edges])
-			this.removeEdge(edge.id);
-		delete this.nodes[id];
-		node.dispose();
+		this.deleteNode(node);
+		this.updateClusterEdges();
 		this.emit("_dataChanged");
 	}
+	// A cluster edge goes with the edges it stands for
 	removeEdge(id: Id) {
 		const edge = this.edges[id];
 		if (!edge)
 			throw new Error("Can't find edge");
 
-		delete this.edges[id];
-		edge.dispose();
+		this.deleteEdge(edge);
+		this.updateClusterEdges();
 		this.emit("_dataChanged");
+	}
+
+	private deleteNode(node: Node) {
+		if (node instanceof ClusterNode) {
+			for (const child of Object.values(node.children))
+				this.deleteNode(child);
+		}
+		for (const edge of [...node.edges])
+			this.deleteEdge(edge);
+		delete this.nodes[node.id];
+		node.dispose();
+	}
+
+	private deleteEdge(edge: Edge) {
+		if (edge instanceof ClusterEdge) {
+			for (const child of Object.values(edge.children))
+				this.deleteEdge(child);
+		}
+		delete this.edges[edge.id];
+		edge.dispose();
 	}
 
 	cluster(nodes: Node[], options: ClusterOptions): ClusterNode {
@@ -406,10 +428,54 @@ export class Network {
 		return node.edges.filter(edge => this.edges[edge.id]);
 	}
 
-	deleteDeadEdges() {
-		const deleteEdges = Object.values(this.edges).filter(edge => edge instanceof ClusterEdge && Object.values(edge.children).length == 0).map(edge => edge.id);
-		deleteEdges.forEach(id => this.removeEdge(id));
-		return deleteEdges;
+	// Rebuild the cluster edges, which stand for edges that cross cluster borders: an edge whose ends are not siblings hangs from the
+	// cluster edge between its ends lifted one level towards the innermost cluster containing both, and so on until the ends are siblings
+	updateClusterEdges() {
+		const old = new Map<string, ClusterEdge>();
+		for (const edge of Object.values(this.edges)) {
+			if (edge instanceof ClusterEdge) {
+				old.set(ClusterEdge.key(edge.from!, edge.to!), edge);
+				delete this.edges[edge.id];
+			}
+		}
+		for (const node of Object.values(this.nodes)) {
+			if (node instanceof ClusterNode)
+				node.edges = [];
+		}
+
+		const made = new Map<string, ClusterEdge>();
+		const hang = (edge: Edge) => {
+			const from = edge.from!, to = edge.to!;
+			if (from.parent === to.parent) {
+				edge.parent = undefined;
+				return;
+			}
+			const scope		= commonCluster(from, to);
+			const lift		= (end: Node) => end.parent === scope ? end : end.parent!;
+			const key		= ClusterEdge.key(lift(from), lift(to));
+			let parent		= made.get(key);
+			if (!parent) {
+				// reused where the same two nodes had one, so it keeps its id, and what is drawn for it
+				parent			= old.get(key) ?? new ClusterEdge(lift(from), lift(to), edge.options, this);
+				parent.children	= {};
+				made.set(key, parent);
+				this.edges[parent.id] = parent;
+				for (const end of [parent.from, parent.to]) {
+					if (end instanceof ClusterNode)
+						end.edges.push(parent);
+				}
+				hang(parent);
+			}
+			parent.children[edge.id] = edge;
+			edge.parent = parent;
+		};
+
+		for (const edge of Object.values(this.edges))
+			hang(edge);
+		for (const [key, edge] of old) {
+			if (!made.has(key))
+				edge.type.dispose();
+		}
 	}
 
 	deleteDeadNodes() {
@@ -1513,218 +1579,83 @@ export interface ClusterOptions {
 	condition?:		ClusterCondition,
 }
 
-class ClusterEdge extends Edge {
+// Stands for the edges between the nodes inside its ends; Network.updateClusterEdges makes them all
+export class ClusterEdge extends Edge {
 	children: Record<Id, Edge> = {};
 
-	constructor(from: Node | undefined, to: Node | undefined, options: EdgeConstruction, body: Network) {
-		if (!from || !to)
-			console.log("disconnected");
-
-		if (!(from instanceof ClusterNode) && !(to instanceof ClusterNode))
-			console.log("bad cluster edge");
-
-		const id = `clusterEdge:${from?.id}->${to?.id}`;
-		super(from, to, {...options, id, from: from?.id ?? 0, to: to?.id ?? 0}, body);
-		body.edges[id] = this;
+	constructor(from: Node, to: Node, options: EdgeOptions, body: Network) {
+		super(from, to, {
+			...options,
+			...[from, to].find(end => end instanceof ClusterNode)?.edgeProperties,
+			id:		`clusterEdge:${from.id}->${to.id}`,
+			from:	from.id,
+			to:		to.id
+		}, body);
 	}
 
-	addChild(child: Edge) {
-		const oldparent = child.parent;
-		if (oldparent)
-			oldparent.removeChild(child);
-		this.children[child.id] = child;
-		child.parent = this;
-	}
-
-	removeChild(child: Edge) {
-		if (child.parent !== this || this.children[child.id] !== child)
-			return;
-		delete child.parent;
-		delete this.children[child.id];
-		// handled by later remove
-		//if (Object.keys(this.children).length == 0)
-		//	this.dispose();
-	}
-
-	open(body: Network, cluster: Node) {
-		console.log(`Open ${this.id}`);
-
-		if (this.parent) {
-			// Transfer cluster edges which are clustered
-			const replacing	= this.parent.children;
-			if (replacing[this.id]) {
-				delete replacing[this.id];
-				Object.values(this.children).forEach(edge => {
-					replacing[edge.id] = edge;
-					edge.parent = this.parent;
-				});
-			}
-
-		} else {
-			const otherNode		= this.other(cluster);
-			const otherCluster	= otherNode instanceof ClusterNode ? otherNode : undefined;
-
-			for (const edge of Object.values(this.children)) {
-				// if the other node is in another cluster, we transfer ownership of edge to the other cluster
-				if (otherCluster) {
-					const other = edge.from?.parent == otherCluster ? edge.to : edge.from;
-					let newEdge = otherCluster.findEdge(other!);
-					if (!newEdge) {
-						// create new clusterEdge from the otherCluster
-						newEdge = new ClusterEdge(
-							edge.from?.parent	== otherCluster ? otherCluster : edge.from,
-							edge.to?.parent		== otherCluster ? otherCluster : edge.to,
-							{...edge.options, ...otherCluster.edgeProperties},
-							body
-						);
-						otherCluster.edges.push(newEdge);
-					}
-					newEdge.children[edge.id] = edge;
-					edge.parent = newEdge;
-				} else {
-					delete edge.parent;
-				}
-			}
-		}
-
-		super.dispose();
-	}
-
-	dispose() {
-		console.log('ClusterEdge dispose');
-		super.dispose();
-	}
-
-
-	endPointsValid(body: Network) {
-		return super.endPointsValid(body)
-			&& Object.values(this.children).some(edge => edge.endPointsValid(body));
+	// cluster edges are shared by the edges in both directions between two nodes
+	static key(a: Node, b: Node) {
+		return [String(a.id), String(b.id)].sort().join('\n');
 	}
 }
 
 export class ClusterNode extends Node {
 	edges:		ClusterEdge[] = [];
 
+	// The children move into the cluster's space: centred on it, and enlarged by 1 / scale
 	constructor(
 		public options:			NodeMods & {id: Id, minNodes: number, scale: number},
 		public children:		Record<Id, Node>,
 		public edgeProperties?:	EdgeMods
 	) {
-		const parent	= Object.values(children)[0].parent;	// all must be the same
-		super(options, parent);
-		this.radius		= Math.ceil(Math.sqrt(Object.values(this.children).length)) * 150 / 2;
+		const nodes		= Object.values(children);
+		super(options, nodes[0].parent);	// all must be the same
+		this.radius		= Math.ceil(Math.sqrt(nodes.length)) * 150 / 2;
+		this.centre		= float2.extent.from(nodes.map(node => node.centre)).centre();
 
-		for (const node of Object.values(this.children)) {
+		for (const node of nodes) {
 			if (node.parent)
 				delete node.parent.children[node.id];
-			node.parent = this;
-		}
-		this.centre = float2.extent.from(Object.values(children).map(node => node.centre)).centre();
-	}
-
-	findEdge(other: Node) {
-		return this.edges.find(edge => edge.other(this) === other);
-	}
-
-	private createNodeEdge(body: Network, edge: Edge) {
-		const from	= edge.from!;
-		const to	= edge.to!;
-		if (from.parent === this && to.parent === this)
-			return;
-
-		let other		= from.parent === this ? to : from;
-		const parent	= edge.parent;
-
-		if (parent) {
-			if (other.parent)
-				other = other.parent;
-
-			let newEdge	= this.findEdge(other);
-			if (!newEdge) {
-				newEdge = new ClusterEdge(this, other, {...edge.options, ...this.edgeProperties}, body);
-				if (other instanceof ClusterNode) {
-					other.edges.push(newEdge);
-					parent.addChild(newEdge);
-					//other.createNodeEdge(body, newEdge);
-				}
-				this.edges.push(newEdge);
-			}
-			newEdge.addChild(edge);
-
-		} else {
-			let newEdge	= this.findEdge(other);
-			if (!newEdge) {
-				newEdge = new ClusterEdge(this, other, {...edge.options, ...this.edgeProperties}, body);
-				this.edges.push(newEdge);
-			}
-			newEdge.addChild(edge);
+			node.parent	= this;
+			node.centre	= node.centre.sub(this.centre).scale(1 / options.scale);
 		}
 	}
 
-	createEdges(body: Network) {
-		for (const node of Object.values(this.children)) {
-			for (const edge of node.edges)
-				this.createNodeEdge(body, edge);
-		}
-	}
-
+	// Put the children back in the cluster's place, and remove it
 	open(body: Network) {
-		console.log(`Open ${this.id}`);
-		const parent	= this.parent;
-
-		if (parent)
-			delete parent.children[this.id];
-
-		// Transfer nodes
-		for (const node of Object.values(this.children)) {
-			node.parent	= parent;
-			if (parent)
-				parent.children[node.id] = node;
-			node.vel	= float2(this.vel.x, this.vel.y);
-			node.centre = this.centre.add(node.centre.scale(this.options.scale));
-		}
-
-		// copy the edges because we cannot iterate over an object that we add or remove from
-		for (const edge of [...this.edges]) {
-			edge.open(body, this);
-			delete body.edges[edge.id];
-		}
-
-		// remove me
+		for (const node of Object.values(this.children))
+			this.release(node);
 		delete body.nodes[this.id];
 		this.dispose();
+		body.updateClusterEdges();
 	}
-/*
-	addNode(body: Network, node: Node) {
-		if (node.parent)
-			delete node.parent.children[node.id];
-		node.parent = this;
-		this.createNodeEdges(body, node);
-	}
-*/
+
+	// Move a child out to the cluster's parent
 	removeNode(body: Network, node: Node) {
-		if (node.parent !== this || this.children[node.id] !== node)
-			return;
+		this.release(node);
+		body.updateClusterEdges();
+	}
 
+	private release(node: Node) {
 		delete this.children[node.id];
-		node.vel	= float2(this.vel.x, this.vel.y);
+		node.parent	= this.parent;
+		if (this.parent)
+			this.parent.children[node.id] = node;
+		node.vel	= this.vel.dup();
 		node.centre = this.centre.add(node.centre.scale(this.options.scale));
-		node.parent = this.parent;
-
-		if (this.parent) {
-			for (const edge of node.edges)
-				this.parent.createNodeEdge(body, edge);
-		} else {
-			// remove cluster edges for unclustered-unclustered edges
-			for (const edge of node.edges) {
-				if (edge.parent && !edge.other(node)!.parent)
-					edge.parent.removeChild(edge);
-			}
-		}
-
 	}
 }
 
+// The innermost cluster containing both nodes, or undefined for the top level
+function commonCluster(a: Node, b: Node) {
+	const outer = new Set<Node>;
+	for (let p = a.parent; p; p = p.parent)
+		outer.add(p);
+	for (let p = b.parent; p; p = p.parent) {
+		if (outer.has(p))
+			return p;
+	}
+}
 
 let clusterCounter = 0;
 function makeClusterNode(body: Network, childNodes: Record<Id, Node>, options: ClusterOptions): ClusterNode {
@@ -1732,13 +1663,11 @@ function makeClusterNode(body: Network, childNodes: Record<Id, Node>, options: C
 	if (Object.values(childNodes).some(node => node.parent !== parent))
 		throw new Error("All nodes must have the same parent");
 	const id		= options.nodes?.id ?? "cluster:" + clusterCounter++;
-	//const pos		= extent2.from(Object.values(childNodes).map(node => node.centre)).centre();
-	const cluster	= new ClusterNode({id, label: id as string, /*pos,*/ minNodes: options.minCluster ?? 2, scale: options.scale ?? 1 / 4, ...options.nodes}, childNodes, options.edges);
-	
-	body.nodes[cluster.id]	= cluster;
+	const cluster	= new ClusterNode({id, label: String(id), minNodes: options.minCluster ?? 2, scale: options.scale ?? 1 / 4, ...options.nodes}, childNodes, options.edges);
 
+	body.nodes[cluster.id]	= cluster;
 	cluster.update(body.nodeOptions(cluster));
-	cluster.createEdges(body);
+	body.updateClusterEdges();
 	return cluster;
 }
 
@@ -1842,68 +1771,13 @@ export function clusterByEdgeCount(body: Network, nodes: Node[], edgeCount: numb
 		.map(i => makeClusterNode(body, i, options));
 }
 
-// Scan all edges for changes in clustering and adjust this if necessary.
+// Open clusters left with fewer than their minimum of children; opening one can leave its own cluster short
 export function clusterUpdateState(body: Network) {
-	for (let changed = true; changed; ) {
-		// get all clusters
-		const clusters = Object.values(body.nodes).filter(node => node instanceof ClusterNode);
-
-		// delete bad edges
-		for (const edge of Object.values(body.edges)) {
-			if (!edge.endPointsValid(body))
-				delete body.edges[edge.id];
-		}
-
-		// Remove edges from cluster nodes
-		for (const cluster of clusters) {
-			cluster.edges = cluster.edges.filter(edge => {
-				if (!body.edges[edge.id])
-					return false;
-				// Remove edges from cluster edges
-				edge.children = Object.fromEntries(Object.values(edge.children).filter(edge => !edge.endPointsValid(body)).map(edge => [edge.id, edge]));
-				return Object.keys(edge.children).length > 0;
-			});
-		}
-
-		// Check changed cluster state of edges
-
-		// Iterating over keys here, because edges may be removed in the loop
-		Object.keys(body.edges).forEach(edgeId => {
-			const edge			= body.edges[edgeId];
-			const clusterFrom	= edge.from?.parent;
-			const clusterTo		= edge.to?.parent;
-			const cluster		= clusterFrom || clusterTo;
-
-			if (cluster) {
-				if (!edge.parent) {
-					// add edge to clustering
-					const other		= clusterFrom ? edge.to : edge.from;
-					const newEdge	= new ClusterEdge(
-						edge.from	== other ? other : cluster,
-						edge.to		== other ? other : cluster,
-						{...edge.options, ...cluster.edgeProperties},
-						body,
-					);
-					newEdge.addChild(edge);
-				}
-			} else if (edge.parent) {
-				delete edge.parent;	// This should not be happening
-			}
-		});
-
-		// Clusters may be nested to any level. Keep on opening until nothing to open
-		changed		= false;
-		for (;;) {
-			// Determine the ids of clusters that need opening
-			const clustersToOpen = clusters.filter(cluster => Object.keys(cluster.children).length < cluster.options.minNodes);
-			if (!clustersToOpen.length)
-				break;
-
-			for (const cluster of clustersToOpen)
-				cluster.open(body);
-
-			changed = true;
-		}
+	for (;;) {
+		const short = Object.values(body.nodes).filter(node => node instanceof ClusterNode).find(cluster => Object.keys(cluster.children).length < cluster.options.minNodes);
+		if (!short)
+			break;
+		short.open(body);
 	}
 }
 
