@@ -13,7 +13,7 @@ import {statistics1} from "@isopodlabs/maths/statistics";
 import {real} from "@isopodlabs/maths/real";
 import {float2, mid} from "@isopodlabs/maths/vector";
 import {line2, circle, shape, bezier2, bezier3} from "@isopodlabs/maths/geometry";
-export type {size, Events, EventId, Id} from './render.js';
+export type {Events, EventId, Id, NodeCreate, NodeMods, EdgeCreate, EdgeMods, EdgeId, NetworkOptions} from './render.js';
 
 //-----------------------------------------------------------------------------
 //	random
@@ -173,6 +173,11 @@ export class Edge implements dispose {
 		return this.type.getCurve(this.from!, this.to!, this.options);
 	}
 
+	// The control point of a quadratic edge's curve
+	control() {
+		return this.type.control(this.from!, this.to!, this.options);
+	}
+
 	setOptions(body: Network, options: EdgeMods) {
 		const dataChanged = false;
 		const currentType = this.type && this.options.type;
@@ -312,9 +317,10 @@ export class Network {
 		this.events.entries[name]?.forEach(f => f(...args));
 	}
 
-	request<K extends EventId>(name: K, ...args: Parameters<Events[K]>): Promise<ReturnType<Events[K]>>;
+	// The first truthy answer from a handler, or undefined if none answers (as when nothing is rendering this network)
+	request<K extends EventId>(name: K, ...args: Parameters<Events[K]>): ReturnType<Events[K]> | undefined;
 	request(name: string, ...args: any[]) {
-		for (const f of this.events.entries[name]) {
+		for (const f of this.events.entries[name] ?? []) {
 			const resp = f(...args);
 			if (resp)
 				return resp;
@@ -375,6 +381,8 @@ export class Network {
 		if (!node)
 			throw new Error("Can't find node");
 
+		for (const edge of [...node.edges])
+			this.removeEdge(edge.id);
 		delete this.nodes[id];
 		node.dispose();
 		this.emit("_dataChanged");
@@ -469,6 +477,7 @@ abstract class EdgeType implements dispose {
 
 	update(_body: Network, _edge: Edge, _options: EdgeOptions) {}
 	abstract getCurve(from: Node, to: Node, options: EdgeOptions): shape<float2>;
+	control(_from: Node, _to: Node, _options: EdgeOptions): float2 | undefined { return undefined; }
 	dispose() {}
 }
 
@@ -487,7 +496,10 @@ class EdgeTypeSelfRef extends EdgeType {
 abstract class EdgeTypeBezier2 extends EdgeType {
 	protected abstract getVia(from: float2, to: float2, factor: number): float2;
 	getCurve(from: Node, to: Node, options: EdgeOptions): shape<float2> {
-		return new bezier2(from.centre, this.getVia(from.centre, to.centre, options.roundness), to.centre);
+		return new bezier2(from.centre, this.control(from, to, options), to.centre);
+	}
+	control(from: Node, to: Node, options: EdgeOptions) {
+		return this.getVia(from.centre, to.centre, options.roundness);
 	}
 }
 
@@ -1992,13 +2004,14 @@ class PhysicsEngine {
 
 		this.setOptions(options);
 		this.discards = [
-			this.body.on("initPhysics",		async (cluster?: Id, stabilization = false) => {
-				this.setPhysicsData(cluster && this.body.nodes[cluster] instanceof ClusterNode
-					? Object.values(this.body.nodes[cluster].children).filter(node => node.physics)
+			this.body.on("initPhysics",		async (id?: Id, stabilization = false) => {
+				const scope		= id === undefined ? undefined : this.body.nodes[id];
+				const cluster	= scope instanceof ClusterNode ? scope : undefined;
+				this.setPhysicsData(cluster, cluster
+					? Object.values(cluster.children).filter(node => node.physics)
 					: Object.values(this.body.nodes).filter(node => !node.parent && node.physics)
 				);
 
-//				this.setPhysicsData(Object.values(this.body.nodes).filter(node => !node.parent && node.physics));
 				if (this.enabled && this.nodes.length) {
 					if (stabilization) {
 						this.stabilizing	= true;
@@ -2094,19 +2107,18 @@ class PhysicsEngine {
 		this.enabled	= true;
 	}
 
-	async setPhysicsData(nodes: Node[]) {
+	// Simulate `nodes`, which are `cluster`'s children (or the top level); edges that leave the cluster pull towards fixed nodes where they cross its border
+	setPhysicsData(cluster: ClusterNode | undefined, nodes: Node[]) {
 		this.forces	= {};
 		this.nodes1	= nodes;
 		this.nodes	= [...nodes];
 		this.vias	= {};
 
-		const cluster		= nodes[0].parent;
-		const perimNodes	= cluster && Object.fromEntries(cluster.edges.map(edge =>
-			[edge.id, this.body.request('edgePos', edge.id, edge.from === cluster).then(pos => {
-				pos = float2(pos.x, pos.y).sub(cluster.centre).scale(1 / cluster.options.scale);
-				return new Node({id: 'perimeter', pos, fixed: {x: true, y: true}});
-			})]
-		));
+		const perimNodes: Record<Id, Node> = cluster ? Object.fromEntries(cluster.edges.map(edge => {
+			const from	= edge.from === cluster;
+			const pos	= this.body.request('edgePos', edge.id, from) ?? edge.getCurve().evaluate(from ? 0 : 1);
+			return [edge.id, new Node({id: 'perimeter', pos: float2(pos.x, pos.y).sub(cluster.centre).scale(1 / cluster.options.scale), fixed: {x: true, y: true}})];
+		})) : {};
 
 		const edges:		Record<Id, Edge>	= {};
 		const perimEdges:	Edge[]				= [];
@@ -2117,9 +2129,7 @@ class PhysicsEngine {
 					if (!edge.parent) {
 						edges[edge.id] = edge;
 					} else if (cluster && edge.parent.connects(cluster)) {
-						const perimNode = await perimNodes![edge.parent.id];
-						const perimEdge = new Edge(node, perimNode, edge.options, this.body);
-						perimEdges.push(perimEdge);
+						perimEdges.push(new Edge(node, perimNodes[edge.parent.id], edge.options, this.body));
 					}
 				}
 			}

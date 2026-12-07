@@ -21,6 +21,7 @@ import {
 
 import {float2, normalise, mid} from "@isopodlabs/maths/vector";
 import {shape, line2, bezier2, bezier3, circle, ellipseArc, distanceToPoint, distanceToT} from "@isopodlabs/maths/geometry";
+import {Network, Node, Edge, ClusterNode, ClusterOptions} from "./engine.js";
 export {Shape} from "./canvas.js";
 
 export interface dispose {
@@ -32,8 +33,6 @@ type PartialRecurse<T, K extends keyof T> = {
 };
 
 export type Id = string | number;
-export interface size {x: number, y: number, r: number}
-export interface transform {x: number, y: number, s: number}
 
 type ScalingFunction  = (min: number, max: number, total: number, value: number) => number;
 
@@ -151,19 +150,6 @@ export type NodeCreate	= NodeMods & {id: Id};
 
 export type GroupOptions = Partial<BaseGroupOptions> & MaybeShape;
 
-export const NodeDefault: NodeOptions = {
-	//FormattingValues
-	color:				'#00ff00',
-	opacity:			1,
-
-	//group
-	shape:				'box' as const,
-	fixed:				{x: false, y: false},
-	physics:			true,
-	mass:				1,
-	margins:			{bottom: 10, left: 10, right: 10, top: 10},
-};
-
 export type EndPointType = 'image'|'circle'|'semicircle'|'box'|'curve'|'diamond'|'triangle'|'bar'|'vee'|'arrow';
 interface EndPointOptions {
 	scale: 				number;
@@ -195,7 +181,6 @@ export interface EdgeOptions extends EdgeFormattingValues {
 	type:				EdgeTypeId,//string,
 	roundness:			number;
 	label?:				string | Partial<LabelOptions>;
-	via?:				float2;
 	physics:			boolean;
 	springLength:		number;
 	selfReference:		{ angle: number, size: number, offset: number},
@@ -207,20 +192,6 @@ export interface EdgeOptions extends EdgeFormattingValues {
 export type EdgeId		= {id: Id} | {from: Id, to: Id};
 export type EdgeMods	= Partial<EdgeOptions>;
 export type EdgeCreate	= EdgeMods & {from: Id; to: Id};
-
-export const EdgeDefault : EdgeOptions = {
-	color:				"#000000",
-	arrowStrikethrough:	false,
-	opacity:			1,
-	physics:			true,
-	springLength:		150,
-	selfReference:		{ angle:0, size:10, offset: 0},
-	type:				"continuous",
-	roundness:			0,
-	width:				1,
-	hover:				{width:	0},
-	selected:			{width: 0},
-};
 
 export interface ModelOptions {
 	theta:					number,
@@ -301,14 +272,6 @@ export interface NetworkOptions {
 	physics?:		PhysicsMods,
 }
 
-const NetworkDefault: NetworkOptions = {
-	autoResize: 	true,
-	edges:			EdgeDefault,
-	nodes:			NodeDefault,
-	groups:			{},
-	interaction:	InteractionDefault,
-};
-
 export class ButtonModifiers {
 	static readonly SHIFT		= 16;
 	static readonly CTRL 		= 17;
@@ -361,11 +324,7 @@ export interface Events {
 
 	//internal
 	_dataChanged:			() => void,
-	_dataLoaded:			() => void,
 	doneLayout:				() => void,
-	refresh:				(enable?: boolean) => void,
-	_resetData:				() => void,
-	_requestRedraw:			() => void,
 
 	initPhysics:			(cluster?: Id, stabilization?: boolean) => void,
 	stepDone:				() => void,
@@ -379,150 +338,53 @@ export interface Events {
 	progress:				() => void,
 	destroy:				() => void,
 
-	update:					(changed: (NodeMods & {id: Id})[], removed: Id[], changed_edges: (EdgeMods & EdgeId)[], removed_edges: Id[]) => void;
-
 // requests
-	sizes:					() => Record<string, size>,
-	edgePos:				(edge: Id, from: boolean) => point,
-	selected:				() => Id[],
-	clusterTransform:		(cluster: Id) => transform,
+	edgePos:				(edge: Id, from: boolean) => point,	// where a cluster's edge crosses its border
 }
 
 export type EventId = keyof Events;
 
 //-----------------------------------------------------------------------------
-//	Node
+//	Views: what drawing the engine's nodes and edges needs on top of the model
 //-----------------------------------------------------------------------------
 
-class Node implements dispose {
-	id:			Id;
-	centre:		float2;
-	options:	NodeMods;
-	shape?:		NodeShape;
-	parent?:	Node;
-	edges:		Record<Id, Edge> = {};
-	boundingBox	= new float2.extent;
-	borderColor = '#000000';
+class NodeView {
+	shape:			NodeShape;
+	boundingBox		= new float2.extent;
+	borderColor		= '#000000';
+	transform?:		Transform2D;	// from a cluster's centre to its children's space
 
-	children?:	Record<Id, Node>;
-	transform?:	Transform2D;	// transform from node centre to child space
-
-	get radius() { return this.shape?.radius ?? 0; }
-
-	constructor(options: NodeCreate) {
-		this.options	= options;
-		this.id			= options.id;
-		this.centre 	= options.pos ? float2(options.pos.x, options.pos.y) : float2.zero();
-	}
-	dispose() {
-		if (this.parent)
-			delete this.parent.children?.[this.id];
+	constructor(public source: NodeMods, options: NodeOptions) {
+		this.shape	= NodeShape.create(options.shape, options);
 	}
 
-	setOptions(options: NodeMods) {
-		this.options	= {...this.options, ...options} as NodeMods;
-		if (options.pos)
-			this.centre = float2(options.pos.x, options.pos.y);
-	}
-
-	update(combined: NodeOptions) {
-		if (!this.shape)// || combined.shape)
-			this.shape	= NodeShape.create(combined.shape, combined);
-	}
-
-	distanceToBorder(dir: float2): number {
-		return this.shape?.distanceToBorder(dir) ?? 0;
-	}
-
-	updateBounds(ctx: CanvasRenderingContext2D, selected: boolean, hover: boolean) {
-		if (this.children) {
-			const scale = (this.options as any).scale;
-			const e = new float2.extent;
-			for (const child of Object.values(this.children))
-				e.combine(child.updateBounds(ctx, false, false));
-
-			//this.transform = new Transform2D(scale, e.centre().mul(-scale));
-			//const ext = e.extent().mul(scale / 2);
-			this.transform = new Transform2D(scale, float2.zero());
-			let ext = e.max.max(e.min.neg()).mul(scale);
-	
-			if (!this.shape)
-				return this.boundingBox = float2.extent.fromCentreExtent(this.centre, ext.scale(2));
-
-			ext = ext.max(this.shape.labelSize(ctx, selected, hover).scale(0.5));
-
-			this.shape.setExtent(new float2.extent(ext.neg(), ext));
-
-		}
-		const size		= this.shape?.getSize(ctx, selected, hover) ?? float2.zero();
-		this.boundingBox.min = this.centre.sub(size);
-		this.boundingBox.max = this.centre.add(size);
-		return this.boundingBox;
-	}
-
-	draw(ctx: CanvasRenderingContext2D, scale: number, values: NodeFormattingValues, selected: boolean, hover: boolean) {
+	draw(ctx: CanvasRenderingContext2D, centre: float2, scale: number, values: NodeFormattingValues, selected: boolean, hover: boolean) {
 		this.borderColor = values.border?.color ?? '#000000';
-		if (this.shape) {
-			if (typeof values.color === 'string') {
-				values.color = parseStyle(ctx, values.color);
-				if (typeof values.color === 'string')
-					values.color = overrideOpacityStyle(ctx, values.color, values.opacity ?? 1);
-			}
-			return this.shape.draw(ctx, this.centre, scale, selected, hover, values);
+		if (typeof values.color === 'string') {
+			values.color = parseStyle(ctx, values.color);
+			if (typeof values.color === 'string')
+				values.color = overrideOpacityStyle(ctx, values.color, values.opacity ?? 1);
 		}
+		return this.shape.draw(ctx, centre, scale, selected, hover, values);
 	}
 }
 
-//-----------------------------------------------------------------------------
-//	Edge
-//-----------------------------------------------------------------------------
-
-class Edge implements dispose {
+class EdgeView {
 	type:		EdgeType;
 	label?:		Label;
-	parent?:	Edge;
 
-	get id() { return this.options.id!; }
-
-	public constructor(public from: Node, public to: Node, public options: EdgeOptions & {via2?: float2}) {
-		if (options.label)
-			this.label	= new Label({...LabelDefault, ...(typeof options.label === 'string' ? {label: options.label} : options.label)});
-		this.type	= EdgeType.create(this.options.type, this);
-
-		//this.from.edges[this.options.id!] = this;
-		//this.to.edges[this.options.id!] = this;
-	}
-
-	dispose() {
-		delete this.from.edges[this.options.id!];
-		delete this.to.edges[this.options.id!];
-	}
-
-	setOptions(options: EdgeMods) {
-		this.options 	= {...this.options, ...options};
-	}
-
-	connects(node: Node) {
-		return this.from == node || this.to == node;
-	}
-
-	other(node: Node): Node {
-		return this.from === node ? this.to : this.from;
+	constructor(public source: EdgeOptions, private view: NetworkView, private edge: Edge) {
+		if (source.label)
+			this.label	= new Label({...LabelDefault, ...(typeof source.label === 'string' ? {label: source.label} : source.label)});
+		this.type	= EdgeType.create(source.type, view, edge);
 	}
 
 	draw(ctx: CanvasRenderingContext2D, scale: number, cluster: Node|undefined, selected: boolean, hover: boolean): (()=>void) | undefined {
-		if (!this.from || !this.to)
-			return;
-
-		const values = {...this.options};
-
-		if (selected || hover) {
-			if (selected && this.options.selected)
-				Object.assign(values, this.options.selected);
-			else if (hover && this.options.hover)
-				Object.assign(values, this.options.hover);
-		}
-		//values.width = Math.max(values.width, 0.3 / scale);
+		const values = {...this.source};
+		if (selected && this.source.selected)
+			Object.assign(values, this.source.selected);
+		else if (hover && this.source.hover)
+			Object.assign(values, this.source.hover);
 		values.color	= this.getColor(ctx, values);
 
 		const shape		= this.type.getCurve(cluster);
@@ -530,13 +392,12 @@ class Edge implements dispose {
 		const toT		= values.toArrow   && !values.arrowStrikethrough ? distanceToT(shape, -Math.abs(values.toArrow.scale))		: 0;
 		this.type.draw(ctx, shape, fromT, toT, values);
 
-
 		if (this.label) {
 			const {pos, dir} = shape.evaluateWithDir(0.5);
 			const x = normalise(dir);
 			if (x.x < 0) {
-				x.x = -x.x;				
-				x.y = -x.y;				
+				x.x = -x.x;
+				x.y = -x.y;
 			}
 			const y = x.perp();
 
@@ -560,11 +421,11 @@ class Edge implements dispose {
 				drawEndPoint(ctx, arrow);
 				ctx.restore();
 			};
-	
+
 			ctx.lineCap		= 'butt';
 			ctx.lineJoin	= 'miter';
 			setShadow(ctx, values.shadow);
-		
+
 			if (values.fromArrow)
 				endpoint(values.fromArrow, 0, true);
 			if (values.toArrow)
@@ -579,99 +440,41 @@ class Edge implements dispose {
 		if (!values.inheritsColor)
 			return typeof values.color === 'string' ? overrideOpacityStyle(ctx, values.color, values.opacity) : values.color;
 
-		if (values.inheritsColor === "both" && this.from.id !== this.to.id) {
-			const grd = ctx.createLinearGradient(
-				this.from.centre.x,	this.from.centre.y,
-				this.to.centre.x,	this.to.centre.y
-			);
-
-			grd.addColorStop(0, this.from.borderColor);
-			grd.addColorStop(1, this.to.borderColor);
-
+		const from	= this.edge.from!;
+		const to	= this.edge.to!;
+		if (values.inheritsColor === "both" && from !== to) {
+			const grd = ctx.createLinearGradient(from.centre.x, from.centre.y, to.centre.x, to.centre.y);
+			grd.addColorStop(0, this.view.nodeView(from).borderColor);
+			grd.addColorStop(1, this.view.nodeView(to).borderColor);
 			return grd;
 		}
-		return overrideOpacityStyle(ctx, (values.inheritsColor === "to" ? this.to : this.from).borderColor, values.opacity);
+		return overrideOpacityStyle(ctx, this.view.nodeView(values.inheritsColor === "to" ? to : from).borderColor, values.opacity);
 	}
 }
 
 //-----------------------------------------------------------------------------
-//	Network
+//	NetworkView
 //-----------------------------------------------------------------------------
 
-class ArrayRecord<T> {
-	entries:	Record<string, T[]> = {};
-	add(name: string, t: T): dispose {
-		(this.entries[name] ??= []).push(t);
-		return { dispose: () => this.remove(name, t) };
-	}
-	remove(name: string, t: T) {
-		const i = this.entries[name]?.findIndex(i => i === t) ?? -1;
-		if (i >= 0)
-			this.entries[name].splice(i, 1);
-	}
-}
-
-export function edgeId(options: EdgeId) {
-	return 'id' in options
-		? options.id
-		: `${options.from}->${options.to}`;
-}
-
-function getClusterEdges(node: Node) : Edge[] {
-	const nodes = node.children!;
-	const usedEdges:	Record<Id, Edge>	= {};
-
-	for (const child of Object.values(nodes)) {
-		for (const edge of Object.values(child.edges)) {
-			const parent = edge.parent;
-			if (parent) {
-				if (parent.connects(node))
-					usedEdges[edge.id!] = edge;
-			} else {
-				if (nodes[edge.other(child).id])
-					usedEdges[edge.id!] = edge;
-			}
+// The edges drawn inside a cluster: those between its children, and those that cross its border
+function getClusterEdges(cluster: ClusterNode): Edge[] {
+	const used = new Set<Edge>;
+	for (const child of Object.values(cluster.children)) {
+		for (const edge of child.edges) {
+			if (edge.parent ? edge.parent.connects(cluster) : cluster.children[edge.other(child)!.id])
+				used.add(edge);
 		}
 	}
-
-	return Object.values(usedEdges);
+	return [...used];
 }
 
-function findItemIn(cluster: Node|undefined, nodes: Node[], edges: Edge[], pos: float2): Node | Edge | undefined {
-	for (const node of nodes) {
-		if (node.boundingBox.contains(pos)) {
-			const d		= pos.sub(node.centre);
-			const len	= d.len();
-			if (len < node.distanceToBorder(d.scale(1 / len))) {
-				if (node.children) {
-					const edges = getClusterEdges(node);
-					const child = findItemIn(node, Object.values(node.children), edges, node.transform!.untransform(d));
-					if (child)
-						return child;
-				}
-				return node;
-			}
-		}
-	}
-	for (const edge of edges) {
-		const shape = edge.type.getCurve(cluster);
-		const d = distanceToPoint(shape, pos);
-		if (d < edge.options.width / 2)
-			return edge;
-	}
-
-}
-export class Network extends Canvas {
-	options: NetworkOptions = NetworkDefault;
-	interaction		= InteractionDefault;
-	events			= new ArrayRecord<(...args: any[])=>unknown>;
-	nodes:			Record<Id, Node>	= {};
-	edges:			Record<Id, Edge>	= {};
-
+// Draws an engine Network on a canvas and lets the user work with it: hover, select, drag, zoom, and the physics loop that animates it
+export class NetworkView extends Canvas {
+	interaction:	InteractionOptions;
 	transform		= new Transform2D;
-	initialized		= false;
 	zooming 		= false;
 	dragging 		= false;
+	dragNode?:		Node;
 	popup			= false;
 	prevMouse		= float2.zero();
 	prevButtons		= new MouseButtons;
@@ -679,11 +482,15 @@ export class Network extends Canvas {
 	zoomTimeoutId?:		number;
 	dragTimeoutId?:		number;
 	hoverTimeoutId?:	number;
+	stepRequest?:		number;
 	over:			Node | Edge | undefined;
 	selected:		Record<Id, Node | Edge> = {};
 	selectRect		= new float2.extent;
-	selectScope?:	Node;
-	cleanups:		dispose[] = [];
+	selectScope?:	ClusterNode;
+	cleanups:		dispose[];
+
+	private nodeViews	= new WeakMap<Node, NodeView>;
+	private edgeViews	= new WeakMap<Edge, EdgeView>;
 
 	canvasToDOM(pos: float2) {
 		return this.transform.transform(pos);
@@ -698,243 +505,267 @@ export class Network extends Canvas {
 		return this.DOMtoCanvas(pos.sub(float2(rect.left, rect.top)));
 	}
 
-	constructor(container: HTMLElement, options: Partial<NetworkOptions>) {
+	constructor(container: HTMLElement, public model: Network) {
 		super(container);
-
+		this.interaction	= {...InteractionDefault, ...model.options.interaction};
 		this.transform.translation = float2(
 			0.5 * this.canvas.clientWidth,
 			0.5 * this.canvas.clientHeight
 		);
 
-		this.setOptions(options);
+		this.cleanups = [
+			model.on('edgePos',		(id, from) => this.edgeView(model.edges[id]).type.getCurve(undefined).evaluate(from ? 0 : 1)),
+			model.on('doneLayout',	() => this.requestRedraw()),
+			model.on('stabilizing',	() => this.requestRedraw()),
+			model.on('stabilized',	stable => {
+				this.requestRedraw();
+				if (!stable)
+					this.scheduleStep();
+			}),
+			model.on('stepDone',	() => {
+				this.requestRedraw();
+				this.scheduleStep();
+			}),
+		];
 
-		this.on('update', (changed, removed, changed_edges, removed_edges) => this.update(changed, removed, changed_edges, removed_edges));
-		this.on('_requestRedraw', () => this.requestRedraw());
-
-		this.on('sizes', () => {
-			const ctx = this.canvas.getContext("2d");
-			if (ctx) {
-				ctx.save();
-				ctx.setTransform(this.pixelRatio, 0, 0, this.pixelRatio, 0, 0);
-				this.transform.apply(ctx);
-
-				for (const node of Object.values(this.nodes)) {
-					if (!node.parent)
-						node.updateBounds(ctx, !!this.selected[node.id], node === this.over);
-				}
-				ctx.restore();
-			}
-			return Object.fromEntries(Object.entries(this.nodes).map(([k, v]) => {
-				const ext = v.boundingBox.size();
-				return [k, {x: ext.x, y: ext.y, r: v.radius}];
-			}));
-		});
-		this.on('selected', () => {
-			return Object.keys(this.selected);
-		});
-		this.on('edgePos', (e, from) => {
-			const edge	= this.edges[e];
-			const shape	= edge.type.getCurve(undefined);//TBD
-			const endT	= from ? 0 : 1;
-				//? findBorderPosition(edge.from, shape, 0, 1, false, 0, 10, 0.2)
-				//: findBorderPosition(edge.to, shape, 0, 1, true, 0, 10, 0.2);
-			return shape.evaluate(endT);
-		});
-		this.on('clusterTransform', cluster => {
-			const node	= this.nodes[cluster];
-			return node.transform
-				? {x: node.transform.translation.x, y: node.transform.translation.y, s: node.transform.scale}
-				: {x: 0, y: 0, s: 0};
-		});
-	}
-
-	dispose() {
-		if (this.redrawRequest)
-			window.cancelAnimationFrame(this.redrawRequest);
-
-		this.cleanups.splice(0).reverse().forEach(i => {
-			try {
-				i.dispose();
-			} catch (error) {
-				console.error(error);
-			}
-		});
-		super.dispose();
-	}
-
-	setOptions(options: Partial<NetworkOptions>) {
-		this.options  		= {...this.options, ...options};
-		this.interaction	= {...this.interaction, ...options.interaction};
-
-		// Automatically adapt to changing size of the container element
-		this.dispose();
-		if (this.options.autoResize) {
-			const observer = new ResizeObserver(() => {
+		// Adapt to changes in the size of the container element and the window
+		if (model.options.autoResize) {
+			const observer	= new ResizeObserver(() => {
 				if (this.updateSize())
 					this.requestRedraw();
 			});
-			observer.observe(this.container);
-			this.cleanups.push({dispose: () => observer.unobserve(this.container)});
-
-			// Automatically adapt to changing size of the browser
-			const resizeFunction = () => this.requestRedraw();
-			window.addEventListener("resize", resizeFunction);
-			this.cleanups.push({dispose: () => window.removeEventListener("resize", resizeFunction)});
+			const resize	= () => this.requestRedraw();
+			observer.observe(container);
+			window.addEventListener("resize", resize);
+			this.cleanups.push(
+				{dispose: () => observer.disconnect()},
+				{dispose: () => window.removeEventListener("resize", resize)},
+			);
 		}
 	}
 
-	update(changed: (NodeMods & {id: Id})[] = [], removed: Id[] = [], changed_edges: (EdgeMods & EdgeId)[] = [], removed_edges: Id[] =[]) {
-		for (const n of removed)
-			this.removeNode(n);
+	dispose() {
+		if (this.stepRequest)
+			window.cancelAnimationFrame(this.stepRequest);
+		for (const cleanup of this.cleanups.splice(0).reverse())
+			cleanup.dispose();
+		super.dispose();
+	}
 
-		for (const e of removed_edges)
-			this.removeEdge(e);
+// views of the model
 
-		for (const n of changed)
-			this.updateNode(n);
+	// Built from the node's options, and rebuilt when the engine replaces them
+	nodeView(node: Node) {
+		let view = this.nodeViews.get(node);
+		if (view?.source !== node.options) {
+			view = new NodeView(node.options, this.model.nodeOptions(node));
+			this.nodeViews.set(node, view);
+		}
+		return view;
+	}
 
-		for (const n of changed) {
-			if ('parent' in n) {
-				const node		= this.nodes[n.id];
-				if (node.parent)
-					delete node.parent.children![node.id];
-				if (n.parent) {
-					const parent	= this.nodes[n.parent];
-					node.parent		= parent;
-					parent.children	= {...parent.children, [node.id]: node};
-				} else {
-					node.parent 	= undefined;
+	edgeView(edge: Edge) {
+		let view = this.edgeViews.get(edge);
+		if (view?.source !== edge.options) {
+			view = new EdgeView(edge.options, this, edge);
+			this.edgeViews.set(edge, view);
+		}
+		return view;
+	}
+
+	distanceToBorder(node: Node, dir: float2) {
+		return this.nodeView(node).shape.distanceToBorder(dir);
+	}
+
+	topNodes() {
+		return Object.values(this.model.nodes).filter(node => !node.parent);
+	}
+
+	topEdges() {
+		return Object.values(this.model.edges).filter(edge => edge.from && edge.to && !edge.from.parent && !edge.to.parent);
+	}
+
+	// Also tells the engine each node's size, which its physics keeps apart
+	private updateBounds(ctx: CanvasRenderingContext2D, node: Node, selected: boolean, hover: boolean): float2.extent {
+		const view = this.nodeView(node);
+		if (node instanceof ClusterNode) {
+			const scale	= node.options.scale;
+			const e		= new float2.extent;
+			for (const child of Object.values(node.children))
+				e.combine(this.updateBounds(ctx, child, false, false));
+
+			view.transform	= new Transform2D(scale, float2.zero());
+			const ext		= e.max.max(e.min.neg()).scale(scale).max(view.shape.labelSize(ctx, selected, hover).scale(0.5));
+			view.shape.setExtent(new float2.extent(ext.neg(), ext));
+		}
+		const size			= view.shape.getSize(ctx, selected, hover);
+		view.boundingBox.min = node.centre.sub(size);
+		view.boundingBox.max = node.centre.add(size);
+		node.size			= view.boundingBox.size();
+		node.radius			= view.shape.radius;
+		return view.boundingBox;
+	}
+
+	private updateAllBounds(ctx: CanvasRenderingContext2D) {
+		ctx.setTransform(this.pixelRatio, 0, 0, this.pixelRatio, 0, 0);
+		this.transform.apply(ctx);
+		for (const node of this.topNodes())
+			this.updateBounds(ctx, node, !!this.selected[node.id], node === this.over);
+	}
+
+	// Size every node as it will be drawn, before the engine lays it out or simulates it
+	measure() {
+		const ctx = this.canvas.getContext("2d");
+		if (ctx) {
+			ctx.save();
+			this.updateAllBounds(ctx);
+			ctx.restore();
+		}
+	}
+
+	private findItemIn(cluster: ClusterNode|undefined, nodes: Node[], edges: Edge[], pos: float2): Node | Edge | undefined {
+		for (const node of nodes) {
+			const view = this.nodeView(node);
+			if (view.boundingBox.contains(pos)) {
+				const d		= pos.sub(node.centre);
+				const len	= d.len();
+				if (len < view.shape.distanceToBorder(d.scale(1 / len))) {
+					if (node instanceof ClusterNode) {
+						const child = this.findItemIn(node, Object.values(node.children), getClusterEdges(node), view.transform!.untransform(d));
+						if (child)
+							return child;
+					}
+					return node;
 				}
 			}
 		}
+		return edges.find(edge => distanceToPoint(this.edgeView(edge).type.getCurve(cluster), pos) < edge.options.width / 2);
+	}
 
-		for (const e of changed_edges)
-			this.updateEdge(e);
+// changing the model
 
-		for (const e of changed_edges) {
-			if ('parent' in e) {
-				const edge		= this.edges[edgeId(e)];
-				if (e.parent) {
-					edge.parent		= this.edges[e.parent];
-					delete edge.from.edges[e.parent];
-					delete edge.to.edges[e.parent];
-				} else {
-					edge.parent		= undefined;
-				}
-			}
+	// Lay out a new graph and let it settle
+	async setGraph(nodes: NodeCreate[], edges: EdgeCreate[]) {
+		for (const node of nodes)
+			this.model.addNode(node);
+		for (const edge of edges)
+			this.model.addEdge(edge);
+		await this.model.layoutNetwork();
+		this.measure();
+		this.model.emit('initPhysics', undefined, true);
+	}
+
+	patch(changed: NodeCreate[], removed: Id[], changedEdges: (EdgeMods & EdgeId)[], removedEdges: Id[]) {
+		for (const id of removedEdges)
+			this.model.removeEdge(id);
+		for (const id of removed)
+			this.model.removeNode(id);
+		for (const node of changed)
+			this.model.updateNode(node);
+		for (const edge of changedEdges)
+			this.model.updateEdge(edge);
+		this.restart(undefined);
+	}
+
+	clusterSelected(options: ClusterOptions) {
+		const nodes = Object.values(this.selected).filter(item => item instanceof Node);
+		if (nodes.length) {
+			const cluster = this.model.cluster(nodes, options);
+			this.model.deleteDeadEdges();
+			this.clearSelection();
+			this.restart(cluster);
 		}
 	}
 
-// events
-	on<K extends EventId>(name: K, func: Events[K]): dispose;
-	on(name: string, func: (...args: any[])=>void): dispose {
-		return this.events.add(name, func);
+	unclusterSelected() {
+		let scope: ClusterNode | undefined;
+		for (const item of Object.values(this.selected)) {
+			if (item instanceof Node && item.parent) {
+				scope ??= item.parent.parent;
+				item.parent.removeNode(this.model, item);
+			}
+		}
+		this.model.deleteDeadEdges();
+		this.restart(scope);
 	}
-	once<K extends EventId>(name: K, func: Events[K]): void;
-	once(name: string, func: (...args: any[])=>void) {
-		const ret = this.events.add(name, (...args) => {
-			func(...args);
-			ret.dispose();
+
+	openCluster(cluster: ClusterNode) {
+		cluster.open(this.model);
+		this.restart(cluster.parent);
+	}
+
+	deleteSelected() {
+		const items = Object.values(this.selected);
+		const scope = items.find(item => item instanceof Node)?.parent;
+		for (const item of items.filter(item => this.live(item))) {
+			if (item instanceof Node)
+				this.model.removeNode(item.id);
+			else
+				this.model.removeEdge(item.id);
+		}
+		this.restart(scope);
+	}
+
+	// Whether the item is still in the model: removing a node takes its edges with it, and opening a cluster takes the cluster
+	private live(item: Node | Edge) {
+		return this.model.nodes[item.id] === item || this.model.edges[item.id] === item;
+	}
+
+	// After the model changes: forget what has gone, and run physics among the nodes in `scope` (or the top level)
+	private restart(scope: ClusterNode | undefined) {
+		this.selected = Object.fromEntries(Object.entries(this.selected).filter(([, item]) => this.live(item)));
+		if (this.over && !this.live(this.over))
+			this.over = undefined;
+		this.measure();
+		this.requestRedraw();
+		this.model.emit('initPhysics', scope?.id, false);
+	}
+
+	private scheduleStep() {
+		this.stepRequest ??= window.requestAnimationFrame(() => {
+			this.stepRequest = undefined;
+			this.model.emit('stepSimulation');
 		});
-	}
-	emit<K extends EventId>(name: K, ...args: Parameters<Events[K]>): void;
-	emit(name: string, ...args: any[]) {
-		this.events.entries[name]?.forEach(f => f(...args));
-	}
-
-	request<K extends EventId>(name: K, ...args: Parameters<Events[K]>): ReturnType<Events[K]>;
-	request(name: string, ...args: any[]) {
-		for (const f of this.events.entries[name]) {
-			const resp = f(...args);
-			if (resp)
-				return resp;
-		}
-	}
-
-
-// nodes
-	nodeOptions(node: Node) {
-		return {
-			...NodeDefault,
-			...this.options?.nodes,
-			...(node.options.group && this.options.groups[node.options.group]),
-			...node.options
-		} as NodeOptions;
-	}
-
-	addNode(options: NodeCreate) {
-		const node = new Node(options);
-		this.nodes[options.id] = node;
-		node.update(this.nodeOptions(node));
-		return node;
-	}
-
-	updateNode(options: NodeMods & {id: Id}) {
-		const node = this.nodes[options.id];
-		if (node) {
-			node.setOptions(options);
-			node.update(this.nodeOptions(node));
-			return node;
-		}
-		return this.addNode(options);
-	}
-
-	removeNode(id: Id) {
-		const node = this.nodes[id];
-		if (!node)
-			throw new Error("Can't find node");
-
-		node.dispose();
-		delete this.nodes[id];
-	}
-
-// edges
-
-	addEdge(options: EdgeCreate) {
-		const id	= edgeId(options);
-		const from	= this.nodes[options.from], to = this.nodes[options.to];
-		const edge	= new Edge(from, to, {id, ...EdgeDefault, ...this.options?.edges, ...options});
-		this.edges[id] = from.edges[id] = to.edges[id] = edge;
-		return edge;
-	}
-
-	updateEdge(options: EdgeMods & EdgeId) {
-		const id	= edgeId(options);
-		const edge	= this.edges[id];
-		if (edge) {
-			edge.setOptions(options);
-			return edge;
-		}
-		return options.from && options.to && this.addEdge({id, from: options.from, to: options.to, ...options});
-	}
-
-	removeEdge(id: Id) {
-		const edge = this.edges[id];
-		if (!edge)
-			throw new Error("Can't find edge");
-
-		edge.dispose();
-		delete this.edges[id];
 	}
 
 // interaction
 
 	clearSelection() {
 		this.selected		= {};
-		this.emit("selection", []);
+		this.model.emit("selection", []);
 	}
 
 	select(id: Id) {
-		this.selected[id] = this.nodes[id] ?? this.edges[id];
-		this.emit("select", id);
+		this.selected[id] = this.model.nodes[id] ?? this.model.edges[id];
+		this.model.emit("select", id);
 	}
 	deselect(id: Id) {
 		delete this.selected[id];
-		this.emit("deselect", id);
+		this.model.emit("deselect", id);
+	}
+
+	// Pin the node and the clusters it is in while it is dragged, and simulate its siblings around it
+	private startDrag(pos: float2) {
+		this.dragging	= true;
+		this.model.emit("dragStart", pos, this.over?.id);
+		if (this.interaction.dragNodes && this.over instanceof Node) {
+			this.dragNode = this.over;
+			for (let node: Node | undefined = this.over; node; node = node.parent)
+				node.fixed = {x: true, y: true};
+			this.model.emit('initPhysics', this.over.parent?.id, false);
+		}
+	}
+
+	private endDrag() {
+		window.clearTimeout(this.dragTimeoutId);
+		this.dragging	= false;
+		for (let node = this.dragNode; node; node = node.parent)
+			node.update(this.model.nodeOptions(node));
+		this.dragNode	= undefined;
+		this.model.emit("dragEnd", this.over?.id);
 	}
 
 	mousemove(x: number, y: number, buttons: MouseButtons) {
-		//console.log('mousemove', x, y, buttons);
 		const mousepos	= float2(x, y);
 		const pos		= this.ViewtoCanvas(mousepos);
 		const wasOver	= this.over;
@@ -943,30 +774,24 @@ export class Network extends Canvas {
 		const click		= buttons.buttons & ~this.prevButtons.buttons;
 
 		if (moved && !this.dragging) {
-
-			this.over	= findItemIn(
-				undefined,
-				Object.values(this.nodes).filter(node => !node.parent),
-				Object.values(this.edges).filter(edge => !edge.from.parent && !edge.to.parent),
-				pos
-			);
+			this.over	= this.findItemIn(undefined, this.topNodes(), this.topEdges(), pos);
 
 			// hover
 			if (this.interaction.hover && wasOver?.id !== this.over?.id) {
 				window.clearTimeout(this.hoverTimeoutId);
 				if (wasOver) {
-					this.emit("dehover", wasOver.id);
+					this.model.emit("dehover", wasOver.id);
 					if (this.popup) {
 						this.popup = false;
-						this.emit("hidePopup", wasOver.id);
+						this.model.emit("hidePopup", wasOver.id);
 					}
 				}
 				if (this.over) {
 					const id = this.over.id;
-					this.emit("hover", id);
+					this.model.emit("hover", id);
 					this.hoverTimeoutId = window.setTimeout(() => {
 						this.popup = true;
-						this.emit("showPopup", mousepos, id);
+						this.model.emit("showPopup", mousepos, id);
 					}, this.interaction.tooltipDelay);
 				}
 				this.requestRedraw();
@@ -974,19 +799,15 @@ export class Network extends Canvas {
 		}
 
 		if (!buttons.test(MouseButtons.PRIMARY)) {
-			// dragEnd
-			if (this.dragging) {
-				window.clearTimeout(this.dragTimeoutId);
-				this.emit("dragEnd", this.over?.id);
-				this.dragging	= false;
-			}
+			if (this.dragging)
+				this.endDrag();
 
 		} else if (click & (1 << MouseButtons.PRIMARY)) {
-			this.emit("click", pos, this.over?.id);
+			this.model.emit("click", pos, this.over?.id);
 
 			this.selectRect.min.x = Infinity;
-			this.selectScope	= this.over instanceof Node ? this.over : undefined;
-			
+			this.selectScope	= this.over instanceof ClusterNode ? this.over : undefined;
+
 			// selection
 			if (this.interaction.selectable) {
 				if (this.over) {
@@ -996,22 +817,19 @@ export class Network extends Canvas {
 							this.deselect(id);
 						else
 							this.select(id);
-					} else {
-						if (!this.selected[id]) {
-							this.clearSelection();
-							this.select(id);
-						}
+					} else if (!this.selected[id]) {
+						this.clearSelection();
+						this.select(id);
 					}
 				} else {
-					this.clearSelection();//+clear rect
+					this.clearSelection();
 				}
 				this.requestRedraw();
 			}
 
 		} else if (moved) {
 			if (this.interaction.rectSelect && buttons.test(MouseButtons.SHIFT)) {
-				// rectangle section
-
+				// rectangle selection, of the top level or of the children of the cluster it started in
 				if (!this.dragging) {
 					this.dragging	= true;
 					this.selectRect.min	= this.ViewtoCanvas(this.prevMouse);
@@ -1022,40 +840,35 @@ export class Network extends Canvas {
 
 				let rect = this.selectRect;
 				for (let parent = this.selectScope; parent; parent = parent.parent) {
-					const transform = parent.transform!.translated(parent.centre);
+					const transform = this.nodeView(parent).transform!.translated(parent.centre);
 					rect = new float2.extent(transform.untransform(rect.min), transform.untransform(rect.max));
 				}
 
-				(this.selectScope ? Object.values(this.selectScope.children!) : Object.values(this.nodes).filter(node => !node.parent)).filter(
-					node => rect.encompasses(node.boundingBox)
-				).forEach(node => this.selected[node.id] = node);
-
+				for (const node of this.selectScope ? Object.values(this.selectScope.children) : this.topNodes()) {
+					if (rect.encompasses(this.nodeView(node).boundingBox))
+						this.selected[node.id] = node;
+				}
 				this.requestRedraw();
 
 			} else if (this.interaction.dragView || this.interaction.dragNodes) {
-				// dragging
-
-				if (!this.dragging) {
-					this.emit("dragStart", pos, this.over?.id);
-					this.dragging	= true;
-				}
+				if (!this.dragging)
+					this.startDrag(pos);
 				window.clearTimeout(this.dragTimeoutId);
 
-				if (this.interaction.dragNodes && this.over instanceof Node) {
+				if (this.dragNode) {
+					// into the node's own space, through the scale of each cluster it is in
 					delta.selfScale(1 / this.transform.scale);
-					for (let over = this.over; over.parent; over = over.parent)
-						delta.selfScale(1 / over.parent.transform!.scale);
+					for (let node = this.dragNode; node.parent; node = node.parent)
+						delta.selfScale(1 / node.parent.options.scale);
+					this.dragNode.centre.selfAdd(delta);
+					this.scheduleStep();
 
 				} else {
 					this.transform = this.transform.translated(delta);
-					this.requestRedraw();
-					this.dragTimeoutId = window.setTimeout(() => {
-						this.dragging = false;
-						this.emit("dragEnd", this.over?.id);
-					}, 250);
+					this.dragTimeoutId = window.setTimeout(() => this.endDrag(), 250);
 				}
-
-				this.emit("dragging", delta, this.over?.id);
+				this.requestRedraw();
+				this.model.emit("dragging", delta, this.over?.id);
 			}
 		}
 
@@ -1064,8 +877,7 @@ export class Network extends Canvas {
 	}
 
 	dblclick(x: number, y: number) {
-		const pos		= this.ViewtoCanvas(float2(x, y));
-		this.emit("dblclick", pos, this.over?.id);
+		this.model.emit("dblclick", this.ViewtoCanvas(float2(x, y)), this.over?.id);
 	}
 
 	zoom(scaleFrac: number, viewX = this.canvas.clientWidth / 2, viewY = this.canvas.clientHeight / 2) {
@@ -1074,7 +886,6 @@ export class Network extends Canvas {
 			window.clearTimeout(this.zoomTimeoutId);
 
 			const rect = this.canvas.getBoundingClientRect();
-
 			this.transform.zoom(scaleFrac, float2(viewX - rect.left, viewY - rect.top));
 
 			this.requestRedraw();
@@ -1087,58 +898,51 @@ export class Network extends Canvas {
 
 // drawing
 
-	private draw(ctx: CanvasRenderingContext2D, viewableArea: float2.extent, trans: Transform2D, cluster: Node|undefined, nodes: Node[], edges: Edge[]) {
+	private draw(ctx: CanvasRenderingContext2D, trans: Transform2D, cluster: ClusterNode|undefined, nodes: Node[], edges: Edge[]) {
 		const drawLaters: (()=>void)[] = [];
-
 		const transform = trans.toCanvasTransform();
 		const scale		= trans.scale;
 
-		// draw edges
-
-		for (const edge of Object.values(edges)) {
+		for (const edge of edges) {
 			ctx.setTransform(transform);
-			const drawLater = edge.draw(ctx, scale, cluster, false, Boolean(this.over && edge.id === this.over.id));
+			const drawLater = this.edgeView(edge).draw(ctx, scale, cluster, !!this.selected[edge.id], edge === this.over);
 			if (drawLater)
 				drawLaters.push(drawLater);
 		}
 
-		// draw nodes
+		const drawNode = (node: Node, values: NodeOptions, selected: boolean, hover: boolean) => {
+			ctx.setTransform(transform);
+			const view		= this.nodeView(node);
+			const drawLater = view.draw(ctx, node.centre, scale, values, selected, hover);
+			if (drawLater)
+				drawLaters.push(drawLater);
+
+			if (node instanceof ClusterNode)
+				this.draw(ctx, trans.combined(view.transform!.translated(node.centre)), node, Object.values(node.children), getClusterEdges(node));
+		};
+
+		// selected and hovered nodes go on top
 		const selected:	Node[] = [];
 		const hovered:	Node[] = [];
 
-		const drawNode = (node: Node, values: any, selected: boolean, hover: boolean) => {
-			ctx.setTransform(transform);
-			const drawLater = node.draw(ctx, scale, values, selected, hover);
-			if (drawLater)
-				drawLaters.push(drawLater);
-
-			if (node.children) {
-				const childTransform = node.transform!.translated(node.centre);
-				this.draw(ctx, viewableArea, trans.combined(childTransform), node, Object.values(node.children), getClusterEdges(node));//, childTransform));
-			}
-		};
-
-		for (const node of Object.values(nodes)) {
-			//if (viewableArea.overlaps(node.boundingBox)) {
-				// set selected and hovered nodes aside
-				if (node === this.over) {
-					hovered.push(node);
-				} else if (this.selected[node.id]) {
-					selected.push(node);
-				} else {
-					drawNode(node, this.nodeOptions(node), false, false);
-				}
-			//}
+		for (const node of nodes) {
+			if (node === this.over)
+				hovered.push(node);
+			else if (this.selected[node.id])
+				selected.push(node);
+			else
+				drawNode(node, this.model.nodeOptions(node), false, false);
 		}
+
 		for (const node of selected) {
-			const values	= this.nodeOptions(node);
+			const values	= this.model.nodeOptions(node);
 			if (values.selected)
 				Object.assign(values, values.selected);
 			drawNode(node, values, true, false);
 		}
 
 		for (const node of hovered) {
-			const values	= this.nodeOptions(node);
+			const values	= this.model.nodeOptions(node);
 			if (this.selected[node.id] && values.selected)
 				Object.assign(values, values.selected);
 			Object.assign(values, values.hover);
@@ -1149,26 +953,19 @@ export class Network extends Canvas {
 			ctx.setTransform(transform);
 			draw();
 		}
-
 	}
 
 	requestRedraw() {
 		super.requestRedraw(ctx => {
 			ctx.setTransform(this.pixelRatio, 0, 0, this.pixelRatio, 0, 0);
-			
-			// clear the canvas
+
 			const w = this.canvas.clientWidth;
 			const h = this.canvas.clientHeight;
 			ctx.clearRect(0, 0, w, h);
 			if (!this.container.clientWidth)
 				return;
 
-			this.transform.apply(ctx);
-
-			for (const node of Object.values(this.nodes)) {
-				if (!node.parent)
-					node.updateBounds(ctx, !!this.selected[node.id], node === this.over);
-			}
+			this.updateAllBounds(ctx);
 
 			ctx.setTransform(this.transform.scaled(this.pixelRatio).toCanvasTransform());
 			ctx.beginPath();
@@ -1179,35 +976,23 @@ export class Network extends Canvas {
 			drawCircle(ctx, 0, 0, 4);
 			performFill(ctx, {color: '#000'});
 
-
 			const drawEdges = (!this.dragging || !this.interaction.hideEdgesOnDrag) && (!this.zooming || !this.interaction.hideEdgesOnZoom);
-			const drawNodes =!this.dragging || !this.interaction.hideNodesOnDrag;
+			const drawNodes = !this.dragging || !this.interaction.hideNodesOnDrag;
 
-			const margin		= 20;
-			const viewableArea	= new float2.extent(
-				makeFloat2(this.DOMtoCanvas(float2(-margin, -margin))),
-				makeFloat2(this.DOMtoCanvas(float2(w + margin, h + margin)))
-			);
-
-			const nodes = Object.values(this.nodes).filter(node => !node.parent);
-
-			this.draw(ctx, viewableArea,
+			this.draw(ctx,
 				this.transform.scaled(this.pixelRatio),
 				undefined,
-				drawNodes ? nodes : [],
-				drawEdges ? Object.values(this.edges).filter(edge => !edge.from.parent && !edge.to.parent) : []
+				drawNodes ? this.topNodes() : [],
+				drawEdges ? this.topEdges() : []
 			);
 
 			if (this.selectRect.min.x !== Infinity) {
 				ctx.setTransform(this.transform.scaled(this.pixelRatio).toCanvasTransform());
 				setLineWidth(ctx, 1, '#00f');
 				ctx.strokeRect(this.selectRect.min.x, this.selectRect.min.y, this.selectRect.max.x - this.selectRect.min.x, this.selectRect.max.y - this.selectRect.min.y);
-			
 			}
 		});
 	}
-
-
 }
 
 //-----------------------------------------------------------------------------
@@ -1496,14 +1281,14 @@ const NodeShapes: Record<NodeShapeId, new (options: NodeOptions) => NodeShape> =
 //	EdgeType
 //-----------------------------------------------------------------------------
 
-function findBorderPosition(node: Node, s: shape<float2>, low: number, high: number, flip: boolean, endPointOffset: number, maxIterations: number, threshold: number): number {
+function findBorderPosition(view: NetworkView, node: Node, s: shape<float2>, low: number, high: number, flip: boolean, endPointOffset: number, maxIterations: number, threshold: number): number {
 	let middle	= (low + high) * 0.5;
 
 	for (let iteration = 0; iteration < maxIterations; ++iteration) {
 		const pos	= s.evaluate(middle);
 		const dir	= pos.sub(node.centre);
 		const len	= dir.len();
-		const distanceToBorder = node.distanceToBorder(dir.scale(1 / len)) + endPointOffset;
+		const distanceToBorder = view.distanceToBorder(node, dir.scale(1 / len)) + endPointOffset;
 		const difference = len - distanceToBorder;
 
 		if (Math.abs(difference) < threshold)
@@ -1521,33 +1306,31 @@ function findBorderPosition(node: Node, s: shape<float2>, low: number, high: num
 }
 
 abstract class EdgeType {
-	static create(type: EdgeTypeId, edge: Edge) {
-		return new EdgeTypes[type](edge);
+	static create(type: EdgeTypeId, view: NetworkView, edge: Edge) {
+		return new EdgeTypes[type](view, edge);
 	}
 
-	constructor(public edge: Edge) {}
+	constructor(protected view: NetworkView, protected edge: Edge) {}
+
+	// only edges with both ends are drawn
+	get from()	{ return this.edge.from!; }
+	get to()	{ return this.edge.to!; }
+
+	protected borderT(node: Node, shape: shape<float2>, flip: boolean) {
+		return findBorderPosition(this.view, node, shape, 0, 1, flip, 0, 10, 0.2);
+	}
+
 	abstract getCurve(cluster: Node|undefined): shape<float2>;	// curve from node boundary to node boundary
 	abstract draw(ctx: CanvasRenderingContext2D, shape: shape<float2>, fromT: number, toT: number, values: EdgeFormattingValues): void;
 }
 
 class EdgeTypeStraight extends EdgeType {
 	getCurve() {
-		const from	= this.edge.from;
-		const to	= this.edge.to;
-		const shape = new line2(from.centre, to.centre);
-
-		const findBorderPosition = (node: Node) => {
-			const dir	= shape.dir();
-			const len	= dir.len();
-			return node.distanceToBorder(dir.scale(1 / len)) / len;
-		};
-
-		const fromT		= findBorderPosition(from);
-		const toT		= 1 - findBorderPosition(to);
-		return new line2(
-			shape.evaluate(fromT).sub(from.centre),
-			shape.evaluate(toT).sub(to.centre)
-		);
+		const shape		= new line2(this.from.centre, this.to.centre);
+		const dir		= shape.dir();
+		const len		= dir.len();
+		const borderT	= (node: Node) => this.view.distanceToBorder(node, dir.scale(1 / len)) / len;
+		return new line2(shape.evaluate(borderT(this.from)), shape.evaluate(1 - borderT(this.to)));
 	}
 
 	draw(ctx: CanvasRenderingContext2D, shape: shape<float2>, fromT: number, toT: number, values: EdgeFormattingValues) {
@@ -1563,21 +1346,13 @@ class EdgeTypeStraight extends EdgeType {
 }
 
 class EdgeTypeSelfRef extends EdgeType {
-	constructor(public edge: Edge) {
-		super(edge);
-	}
-
 	getCurve() {
 		const options	= this.edge.options.selfReference;
 		const dir		= float2.cossin(options.angle);
-		const dist		= this.edge.from.distanceToBorder(dir);
-		const centre	= this.edge.from.centre.add(dir.scale(dist + (options.size - options.offset)));
+		const centre	= this.from.centre.add(dir.scale(this.view.distanceToBorder(this.from, dir) + (options.size - options.offset)));
 		const offset	= options.angle / (Math.PI * 2) + 0.5;
 		const shape		= new circle(centre, options.size).slice(offset, offset + 1);
-
-		const fromT		= findBorderPosition(this.edge.from, shape, 0, 1, false, 0, 10, 0.2);
-		const toT		= findBorderPosition(this.edge.to, shape, 0, 1, true, 0, 10, 0.2);
-		return shape.slice(fromT, toT);
+		return shape.slice(this.borderT(this.from, shape, false), this.borderT(this.to, shape, true));
 	}
 	draw(ctx: CanvasRenderingContext2D, shape: ellipseArc, fromT: number, toT: number, values: EdgeFormattingValues) {
 		const path = new MeasuringPath2D();
@@ -1588,11 +1363,10 @@ class EdgeTypeSelfRef extends EdgeType {
 }
 
 class EdgeTypeBezier2 extends EdgeType {
-	via!:			float2;
-
+	// Inside `cluster`, an edge that leaves it is drawn to where its cluster edge crosses the border
 	getCurve(cluster: Node|undefined) {
-		const from	= this.edge.from;
-		const to	= this.edge.to;
+		const from	= this.from;
+		const to	= this.to;
 
 		let via:	float2|undefined;
 		let fpos:	float2|undefined;
@@ -1600,8 +1374,8 @@ class EdgeTypeBezier2 extends EdgeType {
 
 		const parent = this.edge.parent;
 		if (parent && cluster) {
-			const pcurve	= parent.type.getCurve(undefined);//TBD
-			const transform	= cluster.transform!.translated(cluster.centre);
+			const pcurve	= this.view.edgeView(parent).type.getCurve(undefined);//TBD
+			const transform	= this.view.nodeView(cluster).transform!.translated(cluster.centre);
 
 			if (parent.from === cluster) {
 				const end	= transform.untransform(pcurve.evaluate(0));
@@ -1629,15 +1403,15 @@ class EdgeTypeBezier2 extends EdgeType {
 			}
 		}
 
-		if (!via)
-			via	= this.edge.options.via ? makeFloat2(this.edge.options.via) : mid(from.centre, to.centre);
+		// otherwise the control point of the engine's curve for the edge's type, which physics may be moving
+		via ??= this.edge.control() ?? mid(from.centre, to.centre);
 
 		const shape	= new bezier2(fpos ?? from.centre, via, tpos ?? to.centre);
 
 		return new bezier2(
-			fpos ?? shape.evaluate(findBorderPosition(from, shape, 0, 1, false, 0, 10, 0.2)),
+			fpos ?? shape.evaluate(this.borderT(from, shape, false)),
 			via,
-			tpos ?? shape.evaluate(findBorderPosition(to, shape, 0, 1, true, 0, 10, 0.2))
+			tpos ?? shape.evaluate(this.borderT(to, shape, true))
 		);
 	}
 
@@ -1660,22 +1434,13 @@ class EdgeTypeBezier2 extends EdgeType {
 }
 
 class EdgeTypeBezier3 extends EdgeType {
-	private _getCurve() {
-		const from	= this.edge.from.centre;
-		const to	= this.edge.to.centre;
+	getCurve() {
+		const from	= this.from.centre;
+		const to	= this.to.centre;
 		const d		= to.sub(from);
 		const bulge	= d.perp().scale(this.edge.options.roundness);
-		return new bezier3(from, from.add(d.scale(1/3)).add(bulge), from.add(d.scale(2/3)).add(bulge), to);
-	}
-
-	getCurve() {
-		const from	= this.edge.from;
-		const to	= this.edge.to;
-
-		const shape = this._getCurve();
-		const fromT	= findBorderPosition(from, shape, 0, 1, false, 0, 10, 0.2);
-		const toT	= findBorderPosition(to, shape, 0, 1, true, 0, 10, 0.2);
-		return shape.slice(fromT, toT);
+		const shape	= new bezier3(from, from.add(d.scale(1/3)).add(bulge), from.add(d.scale(2/3)).add(bulge), to);
+		return shape.slice(this.borderT(this.from, shape, false), this.borderT(this.to, shape, true));
 	}
 
 	draw(ctx: CanvasRenderingContext2D, shape: bezier3<float2>, fromT: number, toT: number, values: EdgeFormattingValues) {
@@ -1691,7 +1456,7 @@ class EdgeTypeBezier3 extends EdgeType {
 	}
 }
 
-const EdgeTypes: Record<EdgeTypeId, new (edge: Edge)=> EdgeType> = {
+const EdgeTypes: Record<EdgeTypeId, new (view: NetworkView, edge: Edge)=> EdgeType> = {
 	straight:		EdgeTypeStraight,
 	selfref:		EdgeTypeSelfRef,
 	bezier3:		EdgeTypeBezier3,

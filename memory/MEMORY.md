@@ -1,1 +1,1 @@
-- [Origin and planned re-architecture](architecture.md) — extracted from vscode-extensions/modules; engine/renderer split with duplicated model; plan to run engine in the webview
+- [Origin and architecture](architecture.md) — extracted from vscode-extensions/modules; engine is the one model, NetworkView draws it in the webview

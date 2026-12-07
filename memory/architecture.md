@@ -1,26 +1,26 @@
 ---
 name: architecture
-description: Where this package came from, how the engine/renderer split works now, and the agreed plan to change it
+description: Where this package came from, and how the engine (model) and NetworkView (canvas) divide the work
 metadata:
   type: project
 ---
 
-Extracted on 2026-12-06 from `vscode-extensions/modules` (branch `baseline-cleanup`, after commit 2e50ad4):
-`src/Network.ts` became `src/engine.ts`, `webview/Network.ts` became `src/render.ts`, and `webview/Canvas.ts`
-became `src/canvas.ts`. Only import paths changed; the extraction was agreed as "move as-is first, restructure second".
+Extracted on 2026-12-06 from `vscode-extensions/modules`: `src/Network.ts` became `src/engine.ts`, `webview/Network.ts`
+became `src/render.ts`, `webview/Canvas.ts` became `src/canvas.ts`. It was then restructured (the user's "step 2"):
+the engine used to run in the extension host with a duplicate model in the webview, synced per physics frame.
 
-Current shape: the engine (model, layout, physics, clusters) ran in the VS Code extension host, and the renderer ran
-in the webview. Each side keeps its own Node/Edge/Network model, synced by `update` events. Physics stepped at 60Hz in
-the host and posted every position to the webview each frame. Canvas-only facts reach the engine through `request`
-round trips (`sizes`, `edgePos`, `selected`).
+**Now:** one model. `engine.Network` (DOM-free, tested headless by `test/engine.ts`) holds nodes, edges, clusters,
+layout and physics. `render.NetworkView` draws a `Network` and handles interaction, keeping only drawing state per
+engine object in WeakMaps (`NodeView`, `EdgeView`), rebuilt when the engine replaces a node's or edge's `options`.
+The view writes each node's measured `size`/`radius` onto the engine node during bounds updates, answers the
+engine's synchronous `edgePos` request (border crossing of cluster edges; the engine falls back to the curve end),
+and runs the physics loop on requestAnimationFrame from `stabilized`/`stepDone`. Both share the engine's event bus.
 
-**Why change it:** the extension host is shared by all extensions, the per-frame postMessage traffic scales with
-node count, and the duplicated model has to be kept in sync by hand.
+**Why:** the extension host is shared by all extensions, per-frame postMessage traffic scaled with node count, and
+the duplicated model had to be kept in sync by hand.
 
-**How to apply:** the agreed next step (the user's "step 2") is to run the engine in the webview (optionally in a
-Web Worker) and delete the duplicate model. The extension host then sends only graph data (setGraph/patch/options)
-and receives meaningful events (activate, expand, delete, selectionChanged). Keep `engine` DOM-free so
-`test/engine.ts` can run it headless.
+**How to apply:** a host (e.g. the modules extension) sends graph data (`setGraph`, `patch`) and commands
+(`clusterSelected`, `unclusterSelected`, `deleteSelected`) to a `NetworkView`; nothing per-frame crosses. Keep the
+engine DOM-free at runtime (type-only imports from render). A Web Worker for physics was optional and not done.
 
-Known issues at extraction: `request()` throws if no handler is registered (both sides). In the modules extension,
-the `edgePos` RPC drops its `(edge, from)` arguments, which breaks physics inside a cluster.
+Option and event types still live in `render.ts`, imported type-only by the engine.
