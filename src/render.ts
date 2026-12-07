@@ -243,6 +243,9 @@ export interface LayoutOptions {
 	springConstant:			number,
 }
 
+// turning by this spreads directions evenly however many there are
+const goldenAngle = Math.PI * (3 - Math.sqrt(5));
+
 const InteractionDefault = {
 	dragNodes:				true,	// the nodes that are not fixed can be dragged by the user
 	dragView:				true,	// the view can be dragged around by the user
@@ -669,6 +672,7 @@ export class NetworkView extends Canvas {
 	}
 
 	patch(changed: NodeCreate[], removed: Id[], changedEdges: (EdgeMods & EdgeId)[], removedEdges: Id[]) {
+		const unplaced = changed.filter(node => !node.pos && !this.model.nodes[node.id]);
 		for (const id of removedEdges)
 			this.model.removeEdge(id);
 		for (const id of removed)
@@ -677,7 +681,33 @@ export class NetworkView extends Canvas {
 			this.model.updateNode(node);
 		for (const edge of changedEdges)
 			this.model.updateEdge(edge);
+		this.place(unplaced.map(node => this.model.nodes[node.id]));
 		this.restart(undefined);
+	}
+
+	// Each new node starts an edge's length from a neighbour already placed (or its outermost cluster), each in a new direction,
+	// so physics grows the graph out from what is there; a node with no placed neighbour starts by the origin
+	private place(nodes: Node[]) {
+		const	placed	= new Set(Object.values(this.model.nodes).filter(node => !nodes.includes(node)));
+		let		turn	= 0;
+		while (nodes.length) {
+			const	pending = nodes.filter(node => {
+				const	edge = node.edges.find(edge => placed.has(edge.other(node)!));
+				if (!edge)
+					return true;
+				let		anchor = edge.other(node)!;
+				while (anchor.parent)
+					anchor = anchor.parent;
+				node.centre	= anchor.centre.add(float2.cossin(turn++ * goldenAngle).scale(edge.options.springLength));
+				placed.add(node);
+				return false;
+			});
+			if (pending.length === nodes.length) {
+				pending[0].centre = float2.cossin(turn++ * goldenAngle).scale(turn);
+				placed.add(pending.shift()!);
+			}
+			nodes = pending;
+		}
 	}
 
 	// Only the selected nodes at the level of the first one selected, as a cluster's children are siblings

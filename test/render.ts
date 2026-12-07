@@ -113,6 +113,19 @@ function drawnAt(view: NetworkView, node: Node) {
 		}
 	});
 
+	// 20 joins 16, 21 joins 20, 22 joins 1, which is in c (through b and a), and 23 joins nothing
+	await test('patched-in nodes start beside the neighbours they join', async () => {
+		const	{net, view, clusters: [, , c]} = await nested();
+		view.patch([{id: 20}, {id: 21}, {id: 22}, {id: 23}], [], [{from: 16, to: 20}, {from: 20, to: 21}, {from: 1, to: 22}], []);
+		for (const [id, anchor] of [[20, net.nodes[16]], [21, net.nodes[20]], [22, c]] as const) {
+			const	gap = net.nodes[id].centre.sub(anchor.centre).len();
+			assert(Math.abs(gap - 150) < 1e-6, `${id} starts ${gap} from ${anchor.id}`);
+		}
+		const	tops = view.topNodes().map(node => node.centre);
+		assert(tops.every(finite) && tops.every((p, i) => tops.every((q, j) => i === j || p.sub(q).len() > 0)), 'two nodes start in one place');
+		view.dispose();
+	});
+
 	await test('physics inside a nested cluster', async () => {
 		const	{net, view, clusters: [a]} = await nested();
 		net.emit('initPhysics', a.id, false);

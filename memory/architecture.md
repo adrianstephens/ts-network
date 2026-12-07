@@ -22,6 +22,8 @@ the duplicated model had to be kept in sync by hand.
 **How to apply:** a host (e.g. the modules extension) sends graph data (`setGraph`, `patch`) and commands
 (`clusterSelected`, `unclusterSelected`, `deleteSelected`) to a `NetworkView`; nothing per-frame crosses. Keep the
 engine DOM-free at runtime (type-only imports from render). A Web Worker for physics was optional and not done.
+Only `setGraph` lays out; `patch` places each new node without a `pos` an edge's spring length from a neighbour
+already placed (or that neighbour's outermost cluster), so a host may start from an empty graph and grow it by patches.
 
 Option and event types still live in `render.ts`, imported type-only by the engine.
 
