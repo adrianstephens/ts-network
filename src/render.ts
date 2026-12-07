@@ -484,7 +484,7 @@ export class NetworkView extends Canvas {
 	hoverTimeoutId?:	number;
 	stepRequest?:		number;
 	over:			Node | Edge | undefined;
-	selected:		Record<Id, Node | Edge> = {};
+	selected		= new Map<Id, Node | Edge>();
 	selectRect		= new float2.extent;
 	selectScope?:	ClusterNode;
 	cleanups:		dispose[];
@@ -623,7 +623,7 @@ export class NetworkView extends Canvas {
 		ctx.setTransform(this.pixelRatio, 0, 0, this.pixelRatio, 0, 0);
 		this.transform.apply(ctx);
 		for (const node of this.topNodes())
-			this.updateBounds(ctx, node, !!this.selected[node.id], node === this.over);
+			this.updateBounds(ctx, node, this.selected.has(node.id), node === this.over);
 	}
 
 	// Size every node as it will be drawn, before the engine lays it out or simulates it
@@ -680,10 +680,11 @@ export class NetworkView extends Canvas {
 		this.restart(undefined);
 	}
 
+	// Only the selected nodes at the level of the first one selected, as a cluster's children are siblings
 	clusterSelected(options: ClusterOptions) {
-		const nodes = Object.values(this.selected).filter(item => item instanceof Node);
+		const nodes = [...this.selected.values()].filter(item => item instanceof Node);
 		if (nodes.length) {
-			const cluster = this.model.cluster(nodes, options);
+			const cluster = this.model.cluster(nodes.filter(node => node.parent === nodes[0].parent), options);
 			this.clearSelection();
 			this.restart(cluster);
 		}
@@ -691,7 +692,7 @@ export class NetworkView extends Canvas {
 
 	unclusterSelected() {
 		let scope: ClusterNode | undefined;
-		for (const item of Object.values(this.selected)) {
+		for (const item of this.selected.values()) {
 			if (item instanceof Node && item.parent) {
 				scope ??= item.parent.parent;
 				item.parent.removeNode(this.model, item);
@@ -706,7 +707,7 @@ export class NetworkView extends Canvas {
 	}
 
 	deleteSelected() {
-		const items = Object.values(this.selected);
+		const items = [...this.selected.values()];
 		const scope = items.find(item => item instanceof Node)?.parent;
 		for (const item of items.filter(item => this.live(item))) {
 			if (item instanceof Node)
@@ -724,7 +725,7 @@ export class NetworkView extends Canvas {
 
 	// After the model changes: forget what has gone, and run physics among the nodes in `scope` (or the top level)
 	private restart(scope: ClusterNode | undefined) {
-		this.selected = Object.fromEntries(Object.entries(this.selected).filter(([, item]) => this.live(item)));
+		this.selected = new Map([...this.selected].filter(([, item]) => this.live(item)));
 		if (this.over && !this.live(this.over))
 			this.over = undefined;
 		this.measure();
@@ -742,16 +743,16 @@ export class NetworkView extends Canvas {
 // interaction
 
 	clearSelection() {
-		this.selected		= {};
+		this.selected.clear();
 		this.model.emit("selection", []);
 	}
 
 	select(id: Id) {
-		this.selected[id] = this.model.nodes[id] ?? this.model.edges[id];
+		this.selected.set(id, this.model.nodes[id] ?? this.model.edges[id]);
 		this.model.emit("select", id);
 	}
 	deselect(id: Id) {
-		delete this.selected[id];
+		this.selected.delete(id);
 		this.model.emit("deselect", id);
 	}
 
@@ -824,11 +825,11 @@ export class NetworkView extends Canvas {
 				if (this.over) {
 					const id = this.over.id;
 					if (buttons.test(MouseButtons.SHIFT)) {
-						if (this.selected[id])
+						if (this.selected.has(id))
 							this.deselect(id);
 						else
 							this.select(id);
-					} else if (!this.selected[id]) {
+					} else if (!this.selected.has(id)) {
 						this.clearSelection();
 						this.select(id);
 					}
@@ -861,7 +862,7 @@ export class NetworkView extends Canvas {
 
 				for (const node of this.selectScope ? Object.values(this.selectScope.children) : this.topNodes()) {
 					if (rect.encompasses(this.nodeView(node).boundingBox))
-						this.selected[node.id] = node;
+						this.selected.set(node.id, node);
 				}
 				this.requestRedraw();
 
@@ -920,7 +921,7 @@ export class NetworkView extends Canvas {
 
 		for (const edge of edges) {
 			ctx.setTransform(transform);
-			const drawLater = this.edgeView(edge).draw(ctx, scale, cluster, !!this.selected[edge.id], edge === this.over);
+			const drawLater = this.edgeView(edge).draw(ctx, scale, cluster, this.selected.has(edge.id), edge === this.over);
 			if (drawLater)
 				drawLaters.push(drawLater);
 		}
@@ -943,7 +944,7 @@ export class NetworkView extends Canvas {
 		for (const node of nodes) {
 			if (node === this.over)
 				hovered.push(node);
-			else if (this.selected[node.id])
+			else if (this.selected.has(node.id))
 				selected.push(node);
 			else
 				drawNode(node, this.model.nodeOptions(node), false, false);
@@ -958,7 +959,7 @@ export class NetworkView extends Canvas {
 
 		for (const node of hovered) {
 			const values	= this.model.nodeOptions(node);
-			if (this.selected[node.id] && values.selected)
+			if (this.selected.has(node.id) && values.selected)
 				Object.assign(values, values.selected);
 			Object.assign(values, values.hover);
 			drawNode(node, values, false, true);
@@ -1422,13 +1423,9 @@ class EdgeTypeBezier2 extends EdgeType {
 		// otherwise the control point of the engine's curve for the edge's type, which physics may be moving
 		via ??= this.edge.control() ?? mid(from.centre, to.centre);
 
+		// cut at the borders: moving the ends onto them but keeping the control point bends the curve back on itself
 		const shape	= new bezier2(fpos ?? from.centre, via, tpos ?? to.centre);
-
-		return new bezier2(
-			fpos ?? shape.evaluate(this.borderT(from, shape, false)),
-			via,
-			tpos ?? shape.evaluate(this.borderT(to, shape, true))
-		);
+		return shape.slice(fpos ? 0 : this.borderT(from, shape, false), tpos ? 1 : this.borderT(to, shape, true));
 	}
 
 	draw(ctx: CanvasRenderingContext2D, shape: bezier2<float2>, fromT: number, toT: number, values: EdgeFormattingValues) {

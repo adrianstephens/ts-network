@@ -4,7 +4,7 @@
 //   npx ts-node -P test/tsconfig.json test/render.ts
 import { container, runFrames } from './dom';
 import { Network, Node, ClusterNode } from '../dist/engine';
-import { NetworkView, MouseButtons, getClusterEdges } from '../dist/render';
+import { NetworkView, MouseButtons, getClusterEdges, EdgeTypeId } from '../dist/render';
 import { float2 } from '@isopodlabs/maths/vector';
 
 let		failures = 0;
@@ -25,8 +25,8 @@ async function test(name: string, fn: () => Promise<void>) {
 const finite = (p: float2) => Number.isFinite(p.x) && Number.isFinite(p.y);
 
 // a 4x4 grid; a = {1, 2} inside b = {a, 3, 5} inside c = {b, 6}, and d = {11, 12}, so edges leave clusters at different depths
-async function nested() {
-	const	net = new Network({layout: {randomSeed: 1}});
+async function nested(type: EdgeTypeId = 'dynamic') {
+	const	net = new Network({layout: {randomSeed: 1}, edges: {type}});
 	for (let i = 1; i <= 16; i++)
 		net.addNode({id: i, label: String(i)});
 	for (let i = 0; i < 16; i++) {
@@ -75,12 +75,41 @@ function drawnAt(view: NetworkView, node: Node) {
 		}
 	});
 
+	// An end not on a node drawn in the cluster is on its border, so heads in, toward its centre: the origin of its space
+	await test('edges head away from the nodes they join, and into the clusters they leave', async () => {
+		for (const type of ['dynamic', 'continuous', 'curvedCW', 'straightCross'] as const) {
+			const	{view, clusters} = await nested(type);
+			for (const scope of [undefined, ...clusters]) {
+				for (const edge of scope ? getClusterEdges(scope) : view.topEdges()) {
+					const	curve	= view.edgeView(edge).type.getCurve(scope);
+					const	away	= (end: Node, pos: float2, dir: float2) => end.parent === scope ? dir.dot(pos.sub(end.centre)) : -dir.dot(pos);
+					assert(away(edge.from!, curve.evaluate(0), curve.tangent(0)) > 0, `${type} ${edge.id} in ${scope?.id ?? 'top'} turns back at its start`);
+					assert(away(edge.to!, curve.evaluate(1), curve.tangent(1).neg()) > 0, `${type} ${edge.id} in ${scope?.id ?? 'top'} turns back at its end`);
+				}
+			}
+		}
+	});
+
 	await test('hovering finds nodes inside nested clusters', async () => {
 		const	{view, n} = await nested();
 		for (const id of [1, 3, 6, 11, 16]) {
 			const	pos = drawnAt(view, n(id));
 			view.mousemove(pos.x, pos.y, new MouseButtons);
 			assert(view.over === n(id), `found ${view.over?.id} at node ${id}`);
+		}
+	});
+
+	await test('clustering a selection takes only the nodes at the level of the first selected', async () => {
+		// 3 and 5 are in b, 1 is in a, 15 and 16 are at the top
+		for (const [ids, children, inB] of [[[3, 1, 16, 5], '3,5', true], [[16, 3, 15, 1], '15,16', false]] as const) {
+			const	{net, view, clusters: [, b]} = await nested();
+			for (const id of ids)
+				view.select(id);
+			view.clusterSelected({});
+			const	cluster = net.nodes[ids[0]].parent!;
+			assert(cluster.parent === (inB ? b : undefined), `the cluster of ${ids} is in ${cluster.parent?.id ?? 'top'}`);
+			assert(Object.keys(cluster.children).join() === children, `the cluster of ${ids} holds ${Object.keys(cluster.children)}`);
+			view.dispose();
 		}
 	});
 
