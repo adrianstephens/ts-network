@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+	<meta charset="utf-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1">
+	<title>network demo</title>
+	<link rel="icon" href="data:,">
+	<style>
+		:root {
+			color-scheme: light;
+			font: 13px system-ui, sans-serif;
+		}
+		body {
+			margin: 0;
+			height: 100vh;
+			display: flex;
+			flex-direction: column;
+		}
+		header {
+			display: flex;
+			flex-wrap: wrap;
+			align-items: center;
+			gap: 6px 14px;
+			padding: 8px 10px;
+			border-bottom: 1px solid #ddd;
+			background: #fafafa;
+		}
+		fieldset {
+			display: flex;
+			align-items: center;
+			gap: 6px;
+			margin: 0;
+			padding: 0;
+			border: none;
+		}
+		fieldset + fieldset {
+			padding-left: 14px;
+			border-left: 1px solid #ddd;
+		}
+		label {
+			display: flex;
+			align-items: center;
+			gap: 4px;
+		}
+		input[type=number] {
+			width: 5em;
+		}
+		#status {
+			margin-left: auto;
+			font-variant-numeric: tabular-nums;
+			color: #444;
+		}
+		#root {
+			flex: 1;
+			min-height: 0;
+			position: relative;
+		}
+		#tooltip {
+			position: fixed;
+			display: none;
+			padding: 3px 6px;
+			border: 1px solid #ccc;
+			border-radius: 3px;
+			background: #ffffe8;
+			pointer-events: none;
+		}
+	</style>
+	<script type="importmap">
+	{
+		"imports": {
+			"@isopodlabs/network":				"/esm/common.js",
+			"@isopodlabs/network/run":			"/esm/run.js",
+			"@isopodlabs/network/render":		"/esm/render.js",
+			"@isopodlabs/maths/vector":			"/node_modules/@isopodlabs/maths/esm/vector.js",
+			"@isopodlabs/maths/geometry":		"/node_modules/@isopodlabs/maths/esm/geometry.js",
+			"@isopodlabs/maths/real":			"/node_modules/@isopodlabs/maths/esm/real.js",
+			"@isopodlabs/maths/statistics":		"/node_modules/@isopodlabs/maths/esm/statistics.js"
+		}
+	}
+	</script>
+	<script type="module" src="demo.js"></script>
+</head>
+<body>
+	<header>
+		<fieldset>
+			<label>Graph
+				<select id="graph">
+					<option value="grid">grid</option>
+					<option value="tree">tree</option>
+					<option value="random">random</option>
+					<option value="ring">ring</option>
+					<option value="communities">communities</option>
+					<option value="lists" selected>lists (like the visualizer)</option>
+				</select>
+			</label>
+			<label>Nodes <input id="size" type="number" min="2" max="1000" value="30"></label>
+			<label>Seed <input id="seed" type="number" min="1" value="1"></label>
+			<label>Start
+				<select id="start">
+					<option value="random">random positions</option>
+					<option value="grow">grown from neighbours</option>
+					<option value="kamada-kawai">Kamada-Kawai layout</option>
+				</select>
+			</label>
+			<button id="restart" title="Build the graph again from the same start">Restart</button>
+			<button id="shake" title="Scatter the nodes and let them settle with the current physics">Shake</button>
+		</fieldset>
+		<fieldset>
+			<label>Motion
+				<select id="motion">
+					<option value="minimise" selected>minimise</option>
+					<option value="simulate">simulate</option>
+				</select>
+			</label>
+			<label>Solver
+				<select id="solver">
+					<option value="barnesHut">barnesHut</option>
+					<option value="forceAtlas2Based">forceAtlas2Based</option>
+					<option value="repulsion">repulsion</option>
+					<option value="hierarchicalRepulsion">hierarchicalRepulsion</option>
+				</select>
+			</label>
+			<label><input id="overlap" type="checkbox" checked> avoid overlap</label>
+			<label>Max velocity <input id="maxVelocity" type="number" min="0" step="1" value="10"></label>
+			<label>Min velocity <input id="minVelocity" type="number" min="0" step="0.05" value="0.1"></label>
+		</fieldset>
+		<fieldset>
+			<button id="cluster" title="Cluster the selected nodes">Cluster</button>
+			<button id="uncluster" title="Take the selected nodes out of their cluster">Uncluster</button>
+			<button id="delete" title="Delete the selection (Delete key)">Delete</button>
+		</fieldset>
+		<span id="status"></span>
+	</header>
+	<div id="root"></div>
+	<div id="tooltip"></div>
+</body>
+</html>

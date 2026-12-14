@@ -6,10 +6,15 @@
 		"url": "git+https://github.com/adrianstephens/ts-network.git"
 	},
 	"exports": {
-		"./engine": {
-			"types": "./dist/engine.d.ts",
-			"require": "./dist/engine.js",
-			"import": "./esm/engine.js"
+		".": {
+			"types": "./dist/common.d.ts",
+			"require": "./dist/common.js",
+			"import": "./esm/common.js"
+		},
+		"./run": {
+			"types": "./dist/run.d.ts",
+			"require": "./dist/run.js",
+			"import": "./esm/run.js"
 		},
 		"./render": {
 			"types": "./dist/render.d.ts",
@@ -31,6 +36,7 @@
 		"build": "tsc -p ./tsconfig.json & tsc -p ./tsconfig.esm.json; node -e \"require('fs').writeFileSync('esm/package.json', '{\\\"type\\\": \\\"module\\\"}\\n')\"",
 		"watch": "tsc -watch -p ./",
 		"lint": "eslint \"src/**/*.ts\"",
+		"demo": "tsc -p ./tsconfig.esm.json && node demo/serve.mjs",
 		"test": "ts-node -P test/tsconfig.json test/engine.ts && ts-node -P test/tsconfig.json test/render.ts",
 		"link": "npm link @isopodlabs/maths"
 	},

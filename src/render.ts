@@ -21,16 +21,14 @@ import {
 
 import {float2, normalise, mid} from "@isopodlabs/maths/vector";
 import {shape, line2, bezier2, bezier3, circle, ellipseArc, distanceToPoint, distanceToT} from "@isopodlabs/maths/geometry";
-import {Network, Node, Edge, ClusterNode, ClusterOptions} from "./engine.js";
+import { Network, Node, Edge, ClusterNode, ClusterEdge, ClusterOptions, commonCluster } from "./common.js";
+import { heading } from "./physics.js";
 export {Shape} from "./canvas.js";
 
 export interface dispose {
 	dispose(): void;
 }
 
-type PartialRecurse<T, K extends keyof T> = {
-    [P in keyof T]?: P extends K ? Partial<T[P]> : T[P];
-};
 
 export type Id = string | number;
 
@@ -141,12 +139,28 @@ export interface BaseNodeOptions extends BaseGroupOptions {
 	pos?:				point;
 	group?:				string;// | Partial<NodeFormattingValues>;
 	level?:				number;
+	order?:				number;		// its place among its siblings, when its cluster arranges them
+	title?:				string;		// for a tooltip
 	label?:				string | Partial<LabelOptions>;
 }
 
 export type NodeOptions	= BaseNodeOptions & ShapeOptions;
+// Children stacked in `order`, then as added, `gap` apart and aligned on their left (column) or top (row) edges; stretched,
+// those that are not clusters are made as wide (column) or tall (row) as the widest or tallest
+export interface Arrangement {
+	type:	'column' | 'row';
+	gap?:	number;
+	align?:	'start' | 'stretch';
+}
+
+// A cluster made from data, which may start empty; its children are the nodes made with it as their `parent`
+export interface ClusterSettings {
+	scale?:		number;
+	arrange?:	Arrangement;
+}
+
 export type NodeMods	= Partial<BaseNodeOptions> & MaybeShape;
-export type NodeCreate	= NodeMods & {id: Id};
+export type NodeCreate	= NodeMods & {id: Id, cluster?: ClusterSettings};
 
 export type GroupOptions = Partial<BaseGroupOptions> & MaybeShape;
 
@@ -185,6 +199,9 @@ export interface EdgeOptions extends EdgeFormattingValues {
 	springLength:		number;
 	selfReference:		{ angle: number, size: number, offset: number},
 	forceDirection?:	'vertical'|'horizontal';
+	seeThrough?:		boolean;	// drawn whole from end to end, across cluster borders, rather than through the cluster edges it hangs from
+	fromAngle?:			number;		// leaves its start this way, in turns (0 to 1, from +x), from where that way meets the border
+	toAngle?:			number;		// arrives at its end from this way, in turns, likewise
 
 	selected?:			Partial<EdgeFormattingValues>;
 	hover?:				Partial<EdgeFormattingValues>;
@@ -192,56 +209,6 @@ export interface EdgeOptions extends EdgeFormattingValues {
 export type EdgeId		= {id: Id} | {from: Id, to: Id};
 export type EdgeMods	= Partial<EdgeOptions>;
 export type EdgeCreate	= EdgeMods & {from: Id; to: Id};
-
-export interface ModelOptions {
-	theta:					number,
-	repulsionConstant: 		number,
-	centralGravity:			number,
-	springLength:			number,
-	springConstant:			number,
-	damping:				number,
-	nodeDistance:			number,
-	avoidOverlap:			number,
-}
-
-interface Stabilization {
-	iterations: 			number,
-	updateInterval:			number,
-	adaptiveTimestep:		boolean,
-}
-
-export interface PhysicsOptions {
-	maxVelocity:			number,
-	minVelocity:			number,
-	solver:					string,
-	stabilization:			Stabilization,
-	timestep:				number,
-	wind:					point,
-	centerOfGravity:		point,
-}
-export type PhysicsMods = PartialRecurse<PhysicsOptions, 'stabilization'> & {modelOptions?: Partial<ModelOptions>};
-
-export interface HierarchicalOptions {
-	enabled: 				boolean,
-	levelSeparation: 		number,
-	nodeSpacing: 			number,
-	treeSpacing: 			number,
-	blockShifting: 			boolean,
-	edgeMinimization: 		boolean,
-	parentCentralization: 	boolean,
-	vertical:				boolean,
-	sortMethod: 			'hubsize'|'directedRoots'|'directedLeafs',
-//	shakeTowardsRoots: 		boolean,
-}
-
-export interface LayoutOptions {
-	randomSeed: 			any,
-	improvedLayout: 		boolean,
-	clusterThreshold:		number,
-	hierarchical:			HierarchicalOptions,
-	springLength:			number,
-	springConstant:			number,
-}
 
 // turning by this spreads directions evenly however many there are
 const goldenAngle = Math.PI * (3 - Math.sqrt(5));
@@ -263,17 +230,6 @@ const InteractionDefault = {
 };
 
 export type InteractionOptions = typeof InteractionDefault;
-
-export interface NetworkOptions {
-	autoResize:		boolean,
-	edges:			EdgeMods,
-	nodes:			NodeMods,
-	groups:			Record<Id, GroupOptions>,
-	interaction?:	Partial<InteractionOptions>,
-	layout?:		Partial<LayoutOptions>,
-//	physics?:		Partial<PhysicsOptions>,
-	physics?:		PhysicsMods,
-}
 
 export class ButtonModifiers {
 	static readonly SHIFT		= 16;
@@ -379,7 +335,9 @@ class EdgeView {
 	constructor(public source: EdgeOptions, private view: NetworkView, private edge: Edge) {
 		if (source.label)
 			this.label	= new Label({...LabelDefault, ...(typeof source.label === 'string' ? {label: source.label} : source.label)});
-		this.type	= EdgeType.create(source.type, view, edge);
+		this.type	= edge.from !== edge.to && (source.fromAngle !== undefined || source.toAngle !== undefined)
+			? new EdgeTypeAngled(view, edge)
+			: EdgeType.create(source.type, view, edge);
 	}
 
 	draw(ctx: CanvasRenderingContext2D, scale: number, cluster: Node|undefined, selected: boolean, hover: boolean): (()=>void) | undefined {
@@ -468,7 +426,13 @@ export function getClusterEdges(cluster: ClusterNode): Edge[] {
 				used.add(edge);
 		}
 	}
-	return [...used];
+	return [...used].filter(throughBorders);
+}
+
+// An edge that sees through clusters is drawn whole instead of through the cluster edges it hangs from, which are drawn
+// only for the edges that do not
+function throughBorders(edge: Edge): boolean {
+	return edge instanceof ClusterEdge ? Object.values(edge.children).some(throughBorders) : !(edge.options.seeThrough && edge.parent);
 }
 
 // Draws an engine Network on a canvas and lets the user work with it: hover, select, drag, zoom, and the physics loop that animates it
@@ -598,28 +562,60 @@ export class NetworkView extends Canvas {
 	}
 
 	topEdges() {
-		return Object.values(this.model.edges).filter(edge => edge.from && edge.to && !edge.from.parent && !edge.to.parent);
+		return Object.values(this.model.edges).filter(edge => edge.from && edge.to && !edge.from.parent && !edge.to.parent && throughBorders(edge));
+	}
+
+	// The edges that see through clusters, by the innermost cluster holding both their ends, where they are drawn
+	seeThroughEdges() {
+		const edges = new Map<ClusterNode | undefined, Edge[]>();
+		for (const edge of Object.values(this.model.edges)) {
+			if (edge.options.seeThrough && edge.parent) {
+				const scope = commonCluster(edge.from!, edge.to!);
+				edges.set(scope, [...edges.get(scope) ?? [], edge]);
+			}
+		}
+		return edges;
 	}
 
 	// Also tells the engine each node's size, which its physics keeps apart
-	private updateBounds(ctx: CanvasRenderingContext2D, node: Node, selected: boolean, hover: boolean): float2.extent {
+	// A cluster arranges its children once they are measured, and is sized to hold them
+	private updateBounds(ctx: CanvasRenderingContext2D, node: Node, selected: boolean, hover: boolean, stretch = float2.zero()): float2.extent {
 		const view = this.nodeView(node);
+		view.shape.stretch = stretch;
 		if (node instanceof ClusterNode) {
-			const scale	= node.options.scale;
-			const e		= new float2.extent;
-			for (const child of Object.values(node.children))
-				e.combine(this.updateBounds(ctx, child, false, false));
+			const scale		= node.options.scale;
+			const children	= Object.values(node.children);
+			for (const child of children)
+				this.updateBounds(ctx, child, false, false);
+			if (node.options.arrange?.align === 'stretch')
+				this.stretch(ctx, children, node.options.arrange.type === 'column');
+			node.arrange();
 
+			const e			= new float2.extent;
+			for (const child of children)
+				e.combine(this.placeBounds(child));
 			view.transform	= new Transform2D(scale, float2.zero());
 			const ext		= e.max.max(e.min.neg()).scale(scale).max(view.shape.labelSize(ctx, selected, hover).scale(0.5));
 			view.shape.setExtent(new float2.extent(ext.neg(), ext));
 		}
-		const size			= view.shape.getSize(ctx, selected, hover);
-		view.boundingBox.min = node.centre.sub(size);
-		view.boundingBox.max = node.centre.add(size);
-		node.size			= view.boundingBox.size();
+		node.size			= view.shape.getSize(ctx, selected, hover).scale(2);
 		node.radius			= view.shape.radius;
-		return view.boundingBox;
+		return this.placeBounds(node);
+	}
+
+	// Measured as they are, then again at the size of the largest across the arrangement
+	private stretch(ctx: CanvasRenderingContext2D, children: Node[], column: boolean) {
+		const	rows	= children.filter(child => !(child instanceof ClusterNode));
+		const	width	= Math.max(...rows.map(row => column ? row.size.x : row.size.y));
+		for (const row of rows)
+			this.updateBounds(ctx, row, false, false, column ? float2(width, 0) : float2(0, width));
+	}
+
+	private placeBounds(node: Node) {
+		const box	= this.nodeView(node).boundingBox;
+		box.min		= node.centre.sub(node.size.scale(0.5));
+		box.max		= node.centre.add(node.size.scale(0.5));
+		return box;
 	}
 
 	private updateAllBounds(ctx: CanvasRenderingContext2D) {
@@ -639,7 +635,7 @@ export class NetworkView extends Canvas {
 		}
 	}
 
-	private findItemIn(cluster: ClusterNode|undefined, nodes: Node[], edges: Edge[], pos: float2): Node | Edge | undefined {
+	private findItemIn(cluster: ClusterNode|undefined, nodes: Node[], edges: Edge[], through: Map<ClusterNode | undefined, Edge[]>, pos: float2): Node | Edge | undefined {
 		for (const node of nodes) {
 			const view = this.nodeView(node);
 			if (view.boundingBox.contains(pos)) {
@@ -647,7 +643,7 @@ export class NetworkView extends Canvas {
 				const len	= d.len();
 				if (len === 0 || len < view.shape.distanceToBorder(d.scale(1 / len))) {
 					if (node instanceof ClusterNode) {
-						const child = this.findItemIn(node, Object.values(node.children), getClusterEdges(node), view.transform!.untransform(d));
+						const child = this.findItemIn(node, Object.values(node.children), getClusterEdges(node), through, view.transform!.untransform(d));
 						if (child)
 							return child;
 					}
@@ -655,7 +651,7 @@ export class NetworkView extends Canvas {
 				}
 			}
 		}
-		return edges.find(edge => distanceToPoint(this.edgeView(edge).type.getCurve(cluster), pos) < edge.options.width / 2);
+		return [...edges, ...through.get(cluster) ?? []].find(edge => distanceToPoint(this.edgeView(edge).type.getCurve(cluster), pos) < edge.options.width / 2);
 	}
 
 // changing the model
@@ -666,7 +662,7 @@ export class NetworkView extends Canvas {
 			this.model.addNode(node);
 		for (const edge of edges)
 			this.model.addEdge(edge);
-		await this.model.layoutNetwork();
+		//await this.model.layoutNetwork();
 		this.measure();
 		this.model.emit('initPhysics', undefined, true);
 	}
@@ -675,8 +671,11 @@ export class NetworkView extends Canvas {
 		const unplaced = changed.filter(node => !node.pos && !this.model.nodes[node.id]);
 		for (const id of removedEdges)
 			this.model.removeEdge(id);
-		for (const id of removed)
-			this.model.removeNode(id);
+		// removing a cluster removes what is in it, which may be listed too
+		for (const id of removed) {
+			if (this.model.nodes[id])
+				this.model.removeNode(id);
+		}
 		for (const node of changed)
 			this.model.updateNode(node);
 		for (const edge of changedEdges)
@@ -685,22 +684,28 @@ export class NetworkView extends Canvas {
 		this.restart(undefined);
 	}
 
-	// Each new node starts an edge's length from a neighbour already placed (or its outermost cluster), each in a new direction,
-	// so physics grows the graph out from what is there; a node with no placed neighbour starts by the origin
+	// Each new node starts an edge's length from a placed neighbour in its space (or the neighbour's cluster there), the way the
+	// edge's angles say or else in a new direction, so physics grows the graph out from what is there; one with none starts by the origin
 	private place(nodes: Node[]) {
 		const	placed	= new Set(Object.values(this.model.nodes).filter(node => !nodes.includes(node)));
+		const	sibling	= (node: Node, other: Node | undefined) => {
+			while (other && other.parent !== node.parent)
+				other = other.parent;
+			return other;
+		};
 		let		turn	= 0;
 		while (nodes.length) {
 			const	pending = nodes.filter(node => {
-				const	edge = node.edges.find(edge => placed.has(edge.other(node)!));
-				if (!edge)
-					return true;
-				let		anchor = edge.other(node)!;
-				while (anchor.parent)
-					anchor = anchor.parent;
-				node.centre	= anchor.centre.add(float2.cossin(turn++ * goldenAngle).scale(edge.options.springLength));
-				placed.add(node);
-				return false;
+				for (const edge of node.edges) {
+					const	anchor = sibling(node, edge.other(node));
+					if (anchor && placed.has(anchor)) {
+						const	turns = heading(edge, node);
+						node.centre	= anchor.centre.add(float2.cossin(turns === undefined ? turn++ * goldenAngle : turns * Math.PI * 2).scale(edge.options.springLength));
+						placed.add(node);
+						return false;
+					}
+				}
+				return true;
 			});
 			if (pending.length === nodes.length) {
 				pending[0].centre = float2.cossin(turn++ * goldenAngle).scale(turn);
@@ -786,15 +791,19 @@ export class NetworkView extends Canvas {
 		this.model.emit("deselect", id);
 	}
 
-	// Pin the node and the clusters it is in while it is dragged, and simulate its siblings around it
+	// Pin the node and the clusters it is in while it is dragged, and simulate its siblings around it; a node its cluster
+	// arranges takes the cluster with it
 	private startDrag(pos: float2) {
 		this.dragging	= true;
 		this.model.emit("dragStart", pos, this.over?.id);
 		if (this.interaction.dragNodes && this.over instanceof Node) {
-			this.dragNode = this.over;
-			for (let node: Node | undefined = this.over; node; node = node.parent)
+			let		dragged = this.over;
+			while (dragged.parent?.options.arrange)
+				dragged = dragged.parent;
+			this.dragNode = dragged;
+			for (let node: Node | undefined = dragged; node; node = node.parent)
 				node.fixed = {x: true, y: true};
-			this.model.emit('initPhysics', this.over.parent?.id, false);
+			this.model.emit('initPhysics', dragged.parent?.id, false);
 		}
 	}
 
@@ -816,7 +825,7 @@ export class NetworkView extends Canvas {
 		const click		= buttons.buttons & ~this.prevButtons.buttons;
 
 		if (moved && !this.dragging) {
-			this.over	= this.findItemIn(undefined, this.topNodes(), this.topEdges(), pos);
+			this.over	= this.findItemIn(undefined, this.topNodes(), this.topEdges(), this.seeThroughEdges(), pos);
 
 			// hover
 			if (this.interaction.hover && wasOver?.id !== this.over?.id) {
@@ -944,17 +953,19 @@ export class NetworkView extends Canvas {
 
 // drawing
 
-	private draw(ctx: CanvasRenderingContext2D, trans: Transform2D, cluster: ClusterNode|undefined, nodes: Node[], edges: Edge[]) {
+	// Edges that see through clusters start inside them, so go over the nodes
+	private draw(ctx: CanvasRenderingContext2D, trans: Transform2D, cluster: ClusterNode|undefined, nodes: Node[], edges: Edge[], through: Map<ClusterNode | undefined, Edge[]>) {
 		const drawLaters: (()=>void)[] = [];
 		const transform = trans.toCanvasTransform();
 		const scale		= trans.scale;
 
-		for (const edge of edges) {
+		const drawEdge = (edge: Edge) => {
 			ctx.setTransform(transform);
 			const drawLater = this.edgeView(edge).draw(ctx, scale, cluster, this.selected.has(edge.id), edge === this.over);
 			if (drawLater)
 				drawLaters.push(drawLater);
-		}
+		};
+		edges.forEach(drawEdge);
 
 		const drawNode = (node: Node, values: NodeOptions, selected: boolean, hover: boolean) => {
 			ctx.setTransform(transform);
@@ -964,7 +975,7 @@ export class NetworkView extends Canvas {
 				drawLaters.push(drawLater);
 
 			if (node instanceof ClusterNode)
-				this.draw(ctx, trans.combined(view.transform!.translated(node.centre)), node, Object.values(node.children), getClusterEdges(node));
+				this.draw(ctx, trans.combined(view.transform!.translated(node.centre)), node, Object.values(node.children), getClusterEdges(node), through);
 		};
 
 		// selected and hovered nodes go on top
@@ -995,6 +1006,8 @@ export class NetworkView extends Canvas {
 			drawNode(node, values, false, true);
 		}
 
+		through.get(cluster)?.forEach(drawEdge);
+
 		for (const draw of drawLaters) {
 			ctx.setTransform(transform);
 			draw();
@@ -1016,7 +1029,7 @@ export class NetworkView extends Canvas {
 			ctx.setTransform(this.transform.scaled(this.pixelRatio).toCanvasTransform());
 			ctx.beginPath();
 			drawGrid(ctx, w, h, 100, 100);
-			setLineWidth(ctx, 1, '#000');
+			setLineWidth(ctx, 1, '#ccc');
 			ctx.stroke();
 			ctx.beginPath();
 			drawCircle(ctx, 0, 0, 4);
@@ -1029,7 +1042,8 @@ export class NetworkView extends Canvas {
 				this.transform.scaled(this.pixelRatio),
 				undefined,
 				drawNodes ? this.topNodes() : [],
-				drawEdges ? this.topEdges() : []
+				drawEdges ? this.topEdges() : [],
+				drawEdges ? this.seeThroughEdges() : new Map
 			);
 
 			if (this.selectRect.min.x !== Infinity) {
@@ -1059,6 +1073,7 @@ abstract class NodeShape {
 	label?:		Label;
 	fixed_size	= false;
 	radius		= 0;
+	stretch		= float2.zero();	// the least size its label is given, set by each measure, as its cluster stretches it
 
 	constructor(public options: NodeOptions) {
 		if (options.label)
@@ -1066,7 +1081,7 @@ abstract class NodeShape {
 	}
 
 	labelSize(ctx: CanvasRenderingContext2D, selected: boolean, hover: boolean): float2 {
-		return addMargins(this.label ? this.label.getSize(ctx, selected, hover) : float2.zero(), this.options.margins);
+		return addMargins(this.label ? this.label.getSize(ctx, selected, hover) : float2.zero(), this.options.margins).max(this.stretch);
 	}
 
 	abstract setExtent(ext: float2.extent): float2;
@@ -1327,14 +1342,21 @@ const NodeShapes: Record<NodeShapeId, new (options: NodeOptions) => NodeShape> =
 //	EdgeType
 //-----------------------------------------------------------------------------
 
-function findBorderPosition(view: NetworkView, node: Node, s: shape<float2>, low: number, high: number, flip: boolean, endPointOffset: number, maxIterations: number, threshold: number): number {
+// An edge's end where it is drawn: the node, its centre in the space the edge is drawn in, and the scale it is drawn at there
+interface End {
+	node:	Node;
+	centre:	float2;
+	scale:	number;
+}
+
+function findBorderPosition(view: NetworkView, end: End, s: shape<float2>, low: number, high: number, flip: boolean, endPointOffset: number, maxIterations: number, threshold: number): number {
 	let middle	= (low + high) * 0.5;
 
 	for (let iteration = 0; iteration < maxIterations; ++iteration) {
 		const pos	= s.evaluate(middle);
-		const dir	= pos.sub(node.centre);
+		const dir	= pos.sub(end.centre);
 		const len	= dir.len();
-		const distanceToBorder = view.distanceToBorder(node, dir.scale(1 / len)) + endPointOffset;
+		const distanceToBorder = view.distanceToBorder(end.node, dir.scale(1 / len)) * end.scale + endPointOffset;
 		const difference = len - distanceToBorder;
 
 		if (Math.abs(difference) < threshold)
@@ -1362,21 +1384,57 @@ abstract class EdgeType {
 	get from()	{ return this.edge.from!; }
 	get to()	{ return this.edge.to!; }
 
-	protected borderT(node: Node, shape: shape<float2>, flip: boolean) {
-		return findBorderPosition(this.view, node, shape, 0, 1, flip, 0, 10, 0.2);
+	// An end is in the space the edge is drawn in, `scope`'s, unless the edge sees through the clusters around the end
+	protected end(node: Node, scope: Node | undefined): End {
+		let		centre	= node.centre;
+		let		scale	= 1;
+		if (this.edge.options.seeThrough) {
+			for (let cluster = node.parent; cluster && cluster !== scope; cluster = cluster.parent) {
+				centre	= cluster.centre.add(centre.scale(cluster.options.scale));
+				scale	*= cluster.options.scale;
+			}
+		}
+		return {node, centre, scale};
 	}
 
-	abstract getCurve(cluster: Node|undefined): shape<float2>;	// curve from node boundary to node boundary
+	protected toBorder(end: End, dir: float2) {
+		return this.view.distanceToBorder(end.node, dir) * end.scale;
+	}
+
+	protected borderT(end: End, shape: shape<float2>, flip: boolean) {
+		return findBorderPosition(this.view, end, shape, 0, 1, flip, 0, 10, 0.2);
+	}
+
+	// Inside `cluster`, an edge that leaves it, but does not see through it, ends where its cluster edge crosses the border,
+	// and continues that edge, heading `inward` there; `atTo` says which of its ends that is
+	protected border(cluster: Node | undefined) {
+		const parent = this.edge.parent;
+		if (parent && cluster && !this.edge.options.seeThrough) {
+			const	outer		= this.view.crossing(parent, cluster);
+			const	curve		= this.view.edgeView(outer).type.getCurve(cluster.parent);
+			const	leaves		= outer.from === cluster;
+			const	transform	= this.view.nodeView(cluster).transform!.translated(cluster.centre);
+			return {
+				pos:	transform.untransform(curve.evaluate(leaves ? 0 : 1)),
+				inward:	normalise(curve.tangent(leaves ? 0 : 1)).scale(leaves ? -1 : 1),
+				atTo:	this.from.parent === cluster,
+			};
+		}
+	}
+
+	abstract getCurve(scope: Node|undefined): shape<float2>;	// curve from node boundary to node boundary, in `scope`'s space
 	abstract draw(ctx: CanvasRenderingContext2D, shape: shape<float2>, fromT: number, toT: number, values: EdgeFormattingValues): void;
 }
 
 class EdgeTypeStraight extends EdgeType {
-	getCurve() {
-		const shape		= new line2(this.from.centre, this.to.centre);
+	getCurve(scope: Node|undefined) {
+		const from		= this.end(this.from, scope);
+		const to		= this.end(this.to, scope);
+		const shape		= new line2(from.centre, to.centre);
 		const dir		= shape.dir();
 		const len		= dir.len();
-		const borderT	= (node: Node) => this.view.distanceToBorder(node, dir.scale(1 / len)) / len;
-		return new line2(shape.evaluate(borderT(this.from)), shape.evaluate(1 - borderT(this.to)));
+		const borderT	= (end: End) => this.toBorder(end, dir.scale(1 / len)) / len;
+		return new line2(shape.evaluate(borderT(from)), shape.evaluate(1 - borderT(to)));
 	}
 
 	draw(ctx: CanvasRenderingContext2D, shape: shape<float2>, fromT: number, toT: number, values: EdgeFormattingValues) {
@@ -1392,13 +1450,14 @@ class EdgeTypeStraight extends EdgeType {
 }
 
 class EdgeTypeSelfRef extends EdgeType {
-	getCurve() {
+	getCurve(scope: Node|undefined) {
+		const node		= this.end(this.from, scope);
 		const options	= this.edge.options.selfReference;
 		const dir		= float2.cossin(options.angle);
-		const centre	= this.from.centre.add(dir.scale(this.view.distanceToBorder(this.from, dir) + (options.size - options.offset)));
+		const centre	= node.centre.add(dir.scale(this.toBorder(node, dir) + (options.size - options.offset)));
 		const offset	= options.angle / (Math.PI * 2) + 0.5;
 		const shape		= new circle(centre, options.size).slice(offset, offset + 1);
-		return shape.slice(this.borderT(this.from, shape, false), this.borderT(this.to, shape, true));
+		return shape.slice(this.borderT(node, shape, false), this.borderT(node, shape, true));
 	}
 	draw(ctx: CanvasRenderingContext2D, shape: ellipseArc, fromT: number, toT: number, values: EdgeFormattingValues) {
 		const path = new MeasuringPath2D();
@@ -1409,53 +1468,21 @@ class EdgeTypeSelfRef extends EdgeType {
 }
 
 class EdgeTypeBezier2 extends EdgeType {
-	// Inside `cluster`, an edge that leaves it is drawn to where its cluster edge crosses the border
-	getCurve(cluster: Node|undefined) {
-		const from	= this.from;
-		const to	= this.to;
+	// Cut at the borders: moving the ends onto them but keeping the control point bends the curve back on itself
+	getCurve(scope: Node|undefined) {
+		const from		= this.end(this.from, scope);
+		const to		= this.end(this.to, scope);
+		const border	= this.border(scope);
 
-		let via:	float2|undefined;
-		let fpos:	float2|undefined;
-		let tpos:	float2|undefined;
-
-		const parent = this.edge.parent;
-		if (parent && cluster) {
-			const outer		= this.view.crossing(parent, cluster);
-			const pcurve	= this.view.edgeView(outer).type.getCurve(cluster.parent);
-			const transform	= this.view.nodeView(cluster).transform!.translated(cluster.centre);
-
-			if (outer.from === cluster) {
-				const end	= transform.untransform(pcurve.evaluate(0));
-				const dir	= normalise(pcurve.tangent(0));
-
-				if (from.parent === cluster) {
-					tpos	= end;
-					via		= end.sub(dir.scale(end.sub(from.centre).len() / 2));
-				} else {
-					fpos	= end;
-					via		= end.sub(dir.scale(end.sub(to.centre).len() / 2));
-				}
-			}
-			if (outer.to === cluster) {
-				const end	= transform.untransform(pcurve.evaluate(1));
-				const dir	= normalise(pcurve.tangent(1));
-
-				if (to.parent === cluster) {
-					fpos	= end;
-					via		= end.add(dir.scale(end.sub(to.centre).len() / 2));
-				} else {
-					tpos	= end;
-					via		= end.add(dir.scale(end.sub(from.centre).len() / 2));
-				}
-			}
+		if (border) {
+			const	via		= border.pos.add(border.inward.scale(border.pos.sub((border.atTo ? from : to).centre).len() / 2));
+			const	shape	= border.atTo ? new bezier2(from.centre, via, border.pos) : new bezier2(border.pos, via, to.centre);
+			return border.atTo ? shape.slice(this.borderT(from, shape, false), 1) : shape.slice(0, this.borderT(to, shape, true));
 		}
 
-		// otherwise the control point of the engine's curve for the edge's type, which physics may be moving
-		via ??= this.edge.control() ?? mid(from.centre, to.centre);
-
-		// cut at the borders: moving the ends onto them but keeping the control point bends the curve back on itself
-		const shape	= new bezier2(fpos ?? from.centre, via, tpos ?? to.centre);
-		return shape.slice(fpos ? 0 : this.borderT(from, shape, false), tpos ? 1 : this.borderT(to, shape, true));
+		// the control point of the engine's curve for the edge's type, which physics may be moving
+		const	shape	= new bezier2(from.centre, this.edge.control(from.centre, to.centre) ?? mid(from.centre, to.centre), to.centre);
+		return shape.slice(this.borderT(from, shape, false), this.borderT(to, shape, true));
 	}
 
 	draw(ctx: CanvasRenderingContext2D, shape: bezier2<float2>, fromT: number, toT: number, values: EdgeFormattingValues) {
@@ -1477,13 +1504,13 @@ class EdgeTypeBezier2 extends EdgeType {
 }
 
 class EdgeTypeBezier3 extends EdgeType {
-	getCurve() {
-		const from	= this.from.centre;
-		const to	= this.to.centre;
-		const d		= to.sub(from);
+	getCurve(scope: Node|undefined) {
+		const from	= this.end(this.from, scope);
+		const to	= this.end(this.to, scope);
+		const d		= to.centre.sub(from.centre);
 		const bulge	= d.perp().scale(this.edge.options.roundness);
-		const shape	= new bezier3(from, from.add(d.scale(1/3)).add(bulge), from.add(d.scale(2/3)).add(bulge), to);
-		return shape.slice(this.borderT(this.from, shape, false), this.borderT(this.to, shape, true));
+		const shape	= new bezier3(from.centre, from.centre.add(d.scale(1/3)).add(bulge), from.centre.add(d.scale(2/3)).add(bulge), to.centre);
+		return shape.slice(this.borderT(from, shape, false), this.borderT(to, shape, true));
 	}
 
 	draw(ctx: CanvasRenderingContext2D, shape: bezier3<float2>, fromT: number, toT: number, values: EdgeFormattingValues) {
@@ -1496,6 +1523,32 @@ class EdgeTypeBezier3 extends EdgeType {
 			shape2.c3.x, shape2.c3.y
 		);
 		performStroke2(ctx, values, path);
+	}
+}
+
+// Leaves its start and arrives at its end along the angles it is given, from where they meet the borders; an end without
+// an angle is aimed at, and one on a cluster's border continues the cluster edge crossing it
+class EdgeTypeAngled extends EdgeTypeBezier3 {
+	getCurve(scope: Node|undefined) {
+		const	options	= this.edge.options;
+		const	from	= this.end(this.from, scope);
+		const	to		= this.end(this.to, scope);
+		const	border	= this.border(scope);
+		const	along	= (end: End, angle: number | undefined) => {
+			if (angle !== undefined) {
+				const dir = float2.cossin(angle * Math.PI * 2);
+				return {pos: end.centre.add(dir.scale(this.toBorder(end, dir))), dir};
+			}
+		};
+
+		// each control point is out from its end, along the way the curve goes there
+		const	start	= border && !border.atTo ? {pos: border.pos, dir: border.inward} : along(from, options.fromAngle);
+		const	finish	= border?.atTo ? {pos: border.pos, dir: border.inward} : along(to, options.toAngle);
+		const	p0		= start?.pos ?? from.centre;
+		const	p3		= finish?.pos ?? to.centre;
+		const	reach	= p3.sub(p0).len() / 3;
+		const	shape	= new bezier3(p0, start ? p0.add(start.dir.scale(reach)) : p0, finish ? p3.add(finish.dir.scale(reach)) : p3, p3);
+		return shape.slice(start ? 0 : this.borderT(from, shape, false), finish ? 1 : this.borderT(to, shape, true));
 	}
 }
 
